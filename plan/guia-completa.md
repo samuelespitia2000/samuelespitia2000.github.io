@@ -42,6 +42,51 @@ LIMIT 10;
 ```
 Quita los paréntesis y vuelve a ejecutar: aparecen sesiones que no son de marzo. Ese es el error silencioso.
 
+### Más a fondo
+#### Cómo decide SQL si una fila pasa
+Para cada fila, el WHERE da uno de tres resultados: **verdadero**, **falso** o **desconocido**. Solo pasan las verdaderas. Cuando hay un NULL en la comparación, el resultado es desconocido y la fila se queda por fuera sin avisar.
+
+| Condición | ciudad = 'Lorica' | ciudad es NULL |
+|---|---|---|
+| `ciudad = 'Lorica'` | verdadero | desconocido |
+| `ciudad <> 'Lorica'` | falso | desconocido |
+| `NOT (ciudad = 'Lorica')` | falso | desconocido |
+
+Mira lo que implica: una fila con ciudad vacía no sale ni en "los de Lorica" ni en "los que no son de Lorica". Si sumas los dos resultados, te faltan filas. Pruébalo con las complicaciones:
+
+```sql
+SELECT
+  (SELECT COUNT(*) FROM sesiones)                                     AS todas,
+  (SELECT COUNT(*) FROM sesiones WHERE complicacion = 'Calambres')    AS calambres,
+  (SELECT COUNT(*) FROM sesiones WHERE complicacion <> 'Calambres')   AS otras,
+  (SELECT COUNT(*) FROM sesiones WHERE complicacion <> 'Calambres'
+                                    OR complicacion IS NULL)          AS otras_y_vacias;
+```
+
+17 más 19 no da 244. Las 208 que faltan son las sesiones sin complicación, que tienen NULL.
+
+#### NOT y cómo se reparte
+- `NOT (a AND b)` es lo mismo que `NOT a OR NOT b`.
+- `NOT (a OR b)` es lo mismo que `NOT a AND NOT b`.
+
+Sirve para leer en voz alta condiciones negadas. *"No es (mujer y de Lorica)"* incluye a los hombres de Lorica y a las mujeres de otras ciudades.
+
+#### Mayúsculas y tildes
+En PostgreSQL, `LIKE 'ana%'` no encuentra "Ana": distingue mayúsculas, y para ignorarlas existe `ILIKE`. En SQLite, `LIKE` ignora mayúsculas solo en letras sin tilde. En SQL Server depende de la configuración de la base. La salida segura en cualquier motor es `LOWER(nombre) LIKE 'ana%'`.
+
+#### Alias en el WHERE
+No puedes usar en el WHERE un nombre que inventaste en el SELECT, porque el WHERE se ejecuta antes. En PostgreSQL esto falla: `SELECT peso_pre - peso_post AS kg ... WHERE kg > 3`. Repite la cuenta o usa una CTE. (SQLite sí lo permite; no te acostumbres.) En ORDER BY sí puedes usar el alias, porque va al final.
+
+#### Paginar bien
+`LIMIT 10 OFFSET 20` sin ORDER BY no garantiza nada: el motor puede devolver las filas en cualquier orden, y una misma fila podría salir en dos páginas. **Siempre** ordena por algo único, por ejemplo `ORDER BY fecha DESC, id`.
+
+### Errores comunes
+- **Usar `= NULL`.** No da error, solo devuelve cero filas. Se escribe `IS NULL`.
+- **Mezclar AND y OR sin paréntesis.** La consulta corre y el número sale mal. Es el peor tipo de error porque nadie lo nota.
+- **Comillas dobles para texto.** En SQL el texto va en comillas simples. Las dobles son para nombres de columnas.
+- **`BETWEEN 20 AND 10`.** El menor va primero. Al revés no da error: da cero filas.
+- **Olvidar que `<>` también descarta los NULL.** Si los quieres, agrega `OR columna IS NULL`.
+
 ### Ejercicios
 
 **Ejercicio.** Muestra `nombre` y `ciudad` de las pacientes mujeres que viven en Cereté o Lorica, ordenadas por nombre.
@@ -68,6 +113,26 @@ SELECT id, fecha, duracion_min FROM sesiones
 WHERE duracion_min < 240
 ORDER BY fecha DESC, id DESC
 LIMIT 5;
+```
+
+**Ejercicio.** ¿Cuántas sesiones **no** fueron de 240 minutos y ocurrieron en abril de 2026? Una sola columna `n`.
+
+**Solución.** 
+```sql
+SELECT COUNT(*) AS n
+FROM sesiones
+WHERE duracion_min <> 240
+  AND fecha BETWEEN '2026-04-01' AND '2026-04-30';
+```
+
+**Ejercicio.** Muestra `id`, `nombre` y `ciudad` de los pacientes que **no** son (mujeres de Lorica). Ordena por `id`.
+
+**Solución.** "No es (mujer y de Lorica)" equivale a "no es mujer **o** no es de Lorica".
+```sql
+SELECT id, nombre, ciudad
+FROM pacientes
+WHERE NOT (sexo = 'F' AND ciudad = 'Lorica')
+ORDER BY id;
 ```
 
 ### Pasos de hoy
@@ -141,6 +206,57 @@ LEFT JOIN sesiones s ON s.paciente_id = p.id
 WHERE s.id IS NULL;
 ```
 
+### Más a fondo
+#### Mira cómo se arma un JOIN
+Piensa que el motor toma cada fila de la izquierda y busca en la derecha todas las que cumplen el `ON`. Por cada pareja encontrada escribe una fila. Si encuentra 3 parejas, escribe 3 filas; si no encuentra ninguna, INNER no escribe nada y LEFT escribe una con NULL.
+
+De ahí salen todas las sorpresas:
+
+| Relación | Filas del resultado |
+|---|---|
+| uno a uno | las mismas |
+| uno a varios | las de la tabla "varios" |
+| varios a varios | se multiplican |
+
+#### El filtro en ON o en WHERE no es lo mismo
+Con LEFT JOIN, un filtro sobre la tabla derecha puesto en el **WHERE** borra las filas sin pareja y lo convierte, sin querer, en un INNER JOIN. Si quieres conservarlas, el filtro va en el **ON**.
+
+```sql
+-- Todos los pacientes y cuántas hipotensiones tuvo cada uno (0 incluido)
+SELECT p.nombre, COUNT(s.id) AS hipotensiones
+FROM pacientes p
+LEFT JOIN sesiones s ON s.paciente_id = p.id
+                    AND s.complicacion = 'Hipotensión'
+GROUP BY p.id, p.nombre
+ORDER BY hipotensiones DESC, p.nombre;
+```
+
+Cambia el `AND` por un `WHERE` antes del GROUP BY, ejecuta otra vez y mira cuántos pacientes desaparecen.
+
+#### Unir una tabla consigo misma
+Se llama **self join**. La tabla `personal` guarda en `jefe_id` el id de otra persona de la misma tabla. Se usa la tabla dos veces, con dos alias:
+
+```sql
+SELECT e.nombre AS persona, e.cargo, j.nombre AS jefe
+FROM personal e
+LEFT JOIN personal j ON j.id = e.jefe_id;
+```
+
+#### CROSS JOIN: todas las combinaciones
+Une cada fila de una tabla con cada fila de la otra, sin condición. 4 EPS por 7 máquinas dan 28 filas. Sirve para armar una rejilla completa, por ejemplo todas las sedes por todos los meses, y luego ver cuáles están vacías. Si te sale por accidente, es que olvidaste el `ON`.
+
+#### Cómo comprobar que un JOIN no duplicó
+1. Cuenta filas antes: `SELECT COUNT(*) FROM sesiones`.
+2. Cuenta filas después del JOIN.
+3. Si esperabas una fila por sesión y ahora hay más, busca la clave repetida: `SELECT id, COUNT(*) FROM tabla GROUP BY id HAVING COUNT(*) > 1`.
+
+### Errores comunes
+- **Filtrar en WHERE la tabla derecha de un LEFT JOIN.** Pierdes justo las filas que querías ver.
+- **`COUNT(*)` con LEFT JOIN.** Cuenta 1 para quien no tiene pareja, porque la fila existe. Usa `COUNT(columna_de_la_derecha)`.
+- **Unir por nombre en vez de por id.** Dos personas pueden llamarse igual, y un espacio de más rompe la unión.
+- **Sumar una columna del lado "uno" después de unir con el lado "varios".** Se repite. Agrega primero en una CTE y une después.
+- **No poner alias a las columnas repetidas.** Si las dos tablas tienen `id`, el motor responde *ambiguous column name*.
+
 ### Ejercicios
 
 **Ejercicio.** Lista `nombre` del paciente y nombre de su EPS (llámala `eps`). Deben salir los 18 pacientes, también los que no tienen EPS.
@@ -169,6 +285,26 @@ FROM sesiones s
 JOIN pacientes p ON p.id = s.paciente_id
 JOIN personal  e ON e.id = s.personal_id
 WHERE s.complicacion = 'Calambres';
+```
+
+**Ejercicio.** Muestra `nombre`, `cargo` y el nombre del jefe (`jefe`) de todo el personal, incluida la directora, que no tiene jefe.
+
+**Solución.** 
+```sql
+SELECT e.nombre, e.cargo, j.nombre AS jefe
+FROM personal e
+LEFT JOIN personal j ON j.id = e.jefe_id;
+```
+
+**Ejercicio.** Para **todas** las máquinas, muestra `id` y `n`: cuántas sesiones tuvieron en junio de 2026. Las que no tuvieron deben salir con 0.
+
+**Solución.** El filtro del mes va en el ON. En el WHERE, las máquinas sin sesiones desaparecerían.
+```sql
+SELECT m.id, COUNT(s.id) AS n
+FROM maquinas m
+LEFT JOIN sesiones s ON s.maquina_id = m.id
+                    AND s.fecha BETWEEN '2026-06-01' AND '2026-06-30'
+GROUP BY m.id;
 ```
 
 ### Pasos de hoy
@@ -243,6 +379,64 @@ ORDER BY ktv_prom;
 ```
 `CROSS JOIN` con una tabla de una sola fila pega ese valor a todas las filas.
 
+### Más a fondo
+#### Subconsulta normal y correlacionada
+Una subconsulta **normal** se ejecuta una vez y su resultado se usa para todas las filas. Una **correlacionada** menciona una columna de la consulta de afuera, así que en teoría se calcula de nuevo para cada fila.
+
+```sql
+-- Correlacionada: la última sesión de cada paciente
+SELECT p.nombre,
+       (SELECT MAX(s.fecha) FROM sesiones s
+        WHERE s.paciente_id = p.id) AS ultima
+FROM pacientes p
+ORDER BY ultima DESC;
+```
+
+Se entiende bien, pero con millones de filas puede ser lenta. La misma pregunta con LEFT JOIN y GROUP BY suele ir mejor.
+
+#### El mismo problema, tres formas
+*Pacientes que alguna vez tuvieron cefalea:*
+
+```sql
+-- IN: "el id está en esta lista"
+SELECT nombre FROM pacientes
+WHERE id IN (SELECT paciente_id FROM sesiones WHERE complicacion = 'Cefalea');
+
+-- EXISTS: "hay al menos una fila que cumple"
+SELECT nombre FROM pacientes p
+WHERE EXISTS (SELECT 1 FROM sesiones s
+              WHERE s.paciente_id = p.id AND s.complicacion = 'Cefalea');
+
+-- JOIN: hay que quitar repetidos, porque alguien pudo tener dos
+SELECT DISTINCT p.nombre FROM pacientes p
+JOIN sesiones s ON s.paciente_id = p.id
+WHERE s.complicacion = 'Cefalea';
+```
+
+La tercera necesita DISTINCT. Si lo olvidas, un paciente con tres cefaleas sale tres veces. Por eso, cuando solo quieres **filtrar**, IN o EXISTS son más seguros.
+
+#### La trampa de NOT IN, vista en vivo
+```sql
+SELECT
+ (SELECT COUNT(*) FROM eps
+  WHERE id NOT IN (SELECT eps_id FROM pacientes))                      AS con_not_in,
+ (SELECT COUNT(*) FROM eps e
+  WHERE NOT EXISTS (SELECT 1 FROM pacientes p WHERE p.eps_id = e.id))  AS con_not_exists;
+```
+
+Las dos preguntan lo mismo: EPS sin pacientes. Como hay pacientes con `eps_id` NULL, `NOT IN` siempre da 0, aunque existieran EPS vacías. En esta base las dos dan 0, pero solo la segunda es confiable.
+
+#### CTE encadenadas
+Cada CTE puede usar las anteriores. Se separan con coma y `WITH` se escribe **una sola vez**. Ponles nombres que digan qué contienen: `sesiones_por_mes` y no `t1`.
+
+Para depurar una consulta larga, cambia el SELECT final por `SELECT * FROM nombre_de_la_cte` y mira qué trae cada paso.
+
+### Errores comunes
+- **Subconsulta que devuelve más de una fila donde se espera un valor.** `WHERE costo = (SELECT costo FROM ...)` falla en PostgreSQL. Usa `IN`, o asegúrate de que devuelva una sola.
+- **Coma sobrante** después de la última CTE. Es el error de escritura más común con `WITH`.
+- **Escribir `WITH` dos veces** para dos CTE. Va una vez, y las demás separadas por coma.
+- **`NOT IN` sobre una columna con NULL.** Usa `NOT EXISTS`.
+
 ### Ejercicios
 
 **Ejercicio.** Muestra `id` y `costo` de las sesiones cuyo costo es el máximo de toda la tabla.
@@ -272,6 +466,32 @@ WITH conteo AS (
 SELECT p.nombre, c.n FROM conteo c
 JOIN pacientes p ON p.id = c.paciente_id
 WHERE c.n > 15;
+```
+
+**Ejercicio.** Con dos CTE encadenadas: primero el costo total por paciente, después el promedio de esos totales. Muestra `nombre` y `total` de los pacientes que superan ese promedio.
+
+**Solución.** 
+```sql
+WITH totales AS (
+  SELECT paciente_id, SUM(costo) AS total
+  FROM sesiones GROUP BY paciente_id
+),
+media AS (SELECT AVG(total) AS prom FROM totales)
+SELECT p.nombre, t.total
+FROM totales t
+JOIN pacientes p ON p.id = t.paciente_id
+WHERE t.total > (SELECT prom FROM media);
+```
+
+**Ejercicio.** Con `NOT EXISTS`, muestra el `nombre` de los pacientes que **nunca** tuvieron una complicación, pero que **sí** tienen al menos una sesión.
+
+**Solución.** 
+```sql
+SELECT p.nombre
+FROM pacientes p
+WHERE EXISTS (SELECT 1 FROM sesiones s WHERE s.paciente_id = p.id)
+  AND NOT EXISTS (SELECT 1 FROM sesiones s
+                  WHERE s.paciente_id = p.id AND s.complicacion IS NOT NULL);
 ```
 
 ### Pasos de hoy
@@ -338,6 +558,45 @@ HAVING COUNT(*) > 50;
 ```
 `100.0` con decimal es a propósito: en muchos motores, dividir entero entre entero corta los decimales.
 
+### Más a fondo
+#### CASE dentro de una agregación
+Es la técnica que más vas a usar en reportes: contar o sumar **solo lo que cumple una condición**, varias condiciones en la misma consulta.
+
+```sql
+SELECT m.sede,
+       COUNT(*)                                                AS sesiones,
+       SUM(CASE WHEN s.complicacion IS NOT NULL THEN 1 ELSE 0 END) AS complicadas,
+       SUM(CASE WHEN s.ktv < 1.2 THEN 1 ELSE 0 END)            AS ktv_bajo,
+       ROUND(100.0 * SUM(CASE WHEN s.ktv < 1.2 THEN 1 ELSE 0 END)
+             / COUNT(s.ktv), 1)                                AS pct_ktv_bajo
+FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id
+GROUP BY m.sede;
+```
+
+Con esto también se pasa de filas a columnas (un **pivote**): un `SUM(CASE WHEN mes = 1 ...)` por cada columna. En PostgreSQL existe una forma más corta: `COUNT(*) FILTER (WHERE ktv < 1.2)`.
+
+#### División entera
+`5 / 2` da **2** en PostgreSQL, SQL Server y SQLite, porque los dos son enteros. Por eso se escribe `100.0 * a / b`: al poner un decimal, toda la cuenta pasa a decimales. Si tus porcentajes salen todos en 0, es esto.
+
+#### Dividir entre cero
+`NULLIF(b, 0)` convierte el cero en NULL y la división da NULL en vez de error. Se escribe `a / NULLIF(b, 0)`.
+
+#### Agrupar por varias columnas
+`GROUP BY sede, mes` crea un grupo por cada **combinación** que exista. 2 sedes por 6 meses dan máximo 12 filas. Si una combinación no tuvo sesiones, no aparece.
+
+#### Promedio de promedios: el error elegante
+El promedio de los promedios por sede **no** es el promedio general, salvo que las sedes tengan el mismo número de sesiones. Si Norte tiene 100 sesiones con 1.40 y Centro 10 con 1.00, el promedio real es 1.36, no 1.20. Para el total, vuelve a las filas originales.
+
+#### Sumar sin duplicar
+Si unes `eps` con `pacientes` y `sesiones`, y quieres contar pacientes y sumar costos a la vez, usa `COUNT(DISTINCT p.id)` para los pacientes, porque cada uno se repite una vez por sesión. El `SUM(s.costo)` sí está bien, porque cada sesión aparece una sola vez.
+
+### Errores comunes
+- **`WHERE COUNT(*) > 5`.** La agregación va en HAVING.
+- **Poner en HAVING lo que va en WHERE.** `HAVING sede = 'Norte'` funciona, pero agrupa todo para luego botarlo. Filtra filas en WHERE.
+- **Porcentajes en 0.** División entera: multiplica por `100.0`.
+- **Contar con `COUNT(columna)` creyendo que cuenta filas.** Se salta los NULL.
+- **Promediar porcentajes ya calculados.** Suma numeradores y denominadores, y divide al final.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Cuántos pacientes hay por ciudad? Muestra `ciudad` y `n`, de mayor a menor (desempata por ciudad).
@@ -363,6 +622,30 @@ GROUP BY complicacion;
 ```sql
 SELECT maquina_id, SUM(costo) AS total FROM sesiones
 GROUP BY maquina_id HAVING SUM(costo) > 14000000;
+```
+
+**Ejercicio.** Por cada mes (`mes` en formato `2026-01`), muestra las sesiones de cada sede en dos columnas: `norte` y `centro`.
+
+**Solución.** Es un pivote con CASE.
+```sql
+SELECT strftime('%Y-%m', s.fecha) AS mes,
+       SUM(CASE WHEN m.sede = 'Norte'  THEN 1 ELSE 0 END) AS norte,
+       SUM(CASE WHEN m.sede = 'Centro' THEN 1 ELSE 0 END) AS centro
+FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id
+GROUP BY mes ORDER BY mes;
+```
+
+**Ejercicio.** Por cada `regimen` de EPS: número de pacientes distintos con sesiones (`pacientes`) y costo promedio **por paciente** (`por_paciente`), redondeado sin decimales.
+
+**Solución.** 
+```sql
+SELECT e.regimen,
+       COUNT(DISTINCT p.id) AS pacientes,
+       ROUND(1.0 * SUM(s.costo) / COUNT(DISTINCT p.id)) AS por_paciente
+FROM sesiones s
+JOIN pacientes p ON p.id = s.paciente_id
+JOIN eps e ON e.id = p.eps_id
+GROUP BY e.regimen;
 ```
 
 ### Pasos de hoy
@@ -423,6 +706,54 @@ HAVING AVG(s.ktv) < 1.35
 ORDER BY ktv_prom;
 ```
 
+### Más a fondo
+#### Un problema resuelto de principio a fin
+*"¿Qué porcentaje de las sesiones de cada enfermero terminó con complicación? Solo quienes atendieron más de 20 sesiones."*
+
+1. **Una fila del resultado**: una persona del equipo. GROUP BY persona.
+2. **Tablas**: `sesiones` y `personal`.
+3. **Filas que sobran**: ninguna.
+4. **Cálculo**: complicadas entre total, por 100.
+5. **Grupos que sobran**: los de 20 o menos. HAVING.
+
+Capa 1, solo la unión: `SELECT * FROM sesiones s JOIN personal p ON p.id = s.personal_id LIMIT 5`. Miro que los nombres salgan bien.
+Capa 2, agrego y cuento. Capa 3, pongo el porcentaje y el HAVING:
+
+```sql
+SELECT p.nombre,
+       COUNT(*) AS sesiones,
+       ROUND(100.0 * COUNT(s.complicacion) / COUNT(*), 1) AS pct_complicadas
+FROM sesiones s
+JOIN personal p ON p.id = s.personal_id
+GROUP BY p.id, p.nombre
+HAVING COUNT(*) > 20
+ORDER BY pct_complicadas DESC;
+```
+
+Después, la parte que casi nadie hace: **¿el resultado es justo?** Si una persona atiende siempre la sede con las máquinas viejas, su porcentaje alto no habla de su trabajo. En una entrevista, decir eso vale más que la consulta.
+
+#### Palabras del enunciado y su traducción
+| Si lees... | Piensa en... |
+|---|---|
+| "por cada", "según" | GROUP BY |
+| "que tengan más de", "al menos N" | HAVING |
+| "incluidos los que no tienen" | LEFT JOIN |
+| "que nunca", "sin ningún" | NOT EXISTS, o LEFT JOIN con IS NULL |
+| "el mayor de cada" | ROW_NUMBER (semana 2) |
+| "comparado con el promedio" | subconsulta o CTE |
+| "respecto al mes anterior" | LAG (semana 2) |
+| "distintos", "únicos" | DISTINCT |
+
+#### Qué hacer cuando te bloqueas
+- Escribe en papel **cómo se vería el resultado**, con dos filas inventadas.
+- Resuelve una versión más sencilla: un solo paciente, un solo mes.
+- En una entrevista, habla mientras piensas. Quien evalúa quiere ver tu método, y a veces te da la pista.
+
+### Errores comunes
+- **Escribir de un tirón y buscar el error al final.** Construye por capas.
+- **No leer qué columnas piden.** Una respuesta correcta con columnas de más se califica como incompleta.
+- **Quedarte en silencio 10 minutos.** Di qué intentas y qué te falla.
+
 ### Ejercicios
 
 **Ejercicio.** (8 min) Costo total por EPS. Muestra `nombre` de la EPS y `total`, de mayor a menor.
@@ -461,6 +792,19 @@ GROUP BY p.id, p.nombre HAVING COUNT(*) >= 3;
 SELECT p.nombre, COUNT(s.id) AS n
 FROM pacientes p LEFT JOIN sesiones s ON s.paciente_id = p.id
 GROUP BY p.id, p.nombre;
+```
+
+**Ejercicio.** (12 min) Por EPS, el porcentaje de sesiones con Kt/V menor a 1.2 sobre las que **sí** tienen Kt/V. Columnas: `nombre` de la EPS y `pct`, con 1 decimal, de mayor a menor (desempata por nombre).
+
+**Solución.** 
+```sql
+SELECT e.nombre,
+       ROUND(100.0 * SUM(CASE WHEN s.ktv < 1.2 THEN 1 ELSE 0 END) / COUNT(s.ktv), 1) AS pct
+FROM sesiones s
+JOIN pacientes p ON p.id = s.paciente_id
+JOIN eps e ON e.id = p.eps_id
+GROUP BY e.id, e.nombre
+ORDER BY pct DESC, e.nombre;
 ```
 
 ### Pasos de hoy
@@ -517,6 +861,33 @@ LIMIT 5;
 ```
 Quince preguntas que puedes usar: ingresos por año, por país, por género musical; top 10 clientes; ticket promedio; canciones nunca vendidas; artista con más ventas; empleado con más ventas; clientes sin compras en el último año; mes con más ingresos; duración promedio por género; listas con más canciones; clientes por encima del promedio; ventas por formato; primer pedido de cada cliente.
 
+### Más a fondo
+#### Las 15 preguntas, si no se te ocurren
+Básicas: (1) clientes por país; (2) facturación total por año; (3) los 5 países con más ingresos; (4) canciones por género; (5) duración promedio por género.
+Intermedias: (6) los 10 clientes que más gastan; (7) empleado con más ventas; (8) géneros más vendidos por país; (9) clientes que nunca compraron rock; (10) discos nunca vendidos.
+De criterio: (11) ticket promedio por país con más de 5 clientes; (12) porcentaje de ingresos de los 10 mejores clientes; (13) meses con caída frente al anterior; (14) canciones que están en más de 3 listas; (15) una pregunta tuya.
+
+#### Cómo escribir un hallazgo que sirva
+Un hallazgo tiene **cifra, comparación y consecuencia**.
+- Flojo: *"EE. UU. es el país con más ventas"*.
+- Fuerte: *"EE. UU. aporta 1 de cada 4 dólares, el doble que Canadá, así que una caída allí pega primero"*.
+
+#### Estructura del repositorio
+```texto
+sql-chinook/
+  README.md          pregunta general, 3 hallazgos, cómo correrlo
+  consultas/01_basicas.sql
+  consultas/02_intermedias.sql
+  consultas/03_criterio.sql
+  img/esquema.png    el dibujo de las tablas
+```
+En el README enlaza Chinook, di qué motor usaste y pon los hallazgos **antes** de las instrucciones.
+
+### Errores comunes
+- **Subir solo el archivo .sql, sin README.** Nadie va a ejecutarlo para entenderlo.
+- **Copiar las consultas de un tutorial.** En la entrevista te piden explicar una línea. Escribe las tuyas.
+- **Consultas sin formato.** Una cláusula por línea y sangría pareja: se lee como tu letra.
+
 ### Pasos de hoy
 - [ ] Descarga `Chinook_Sqlite.sqlite` (enlace abajo) y ábrela con DB Browser for SQLite, que es gratis y tiene interfaz en español.
 - [ ] Explora las tablas con los 4 pasos de arriba (15 min).
@@ -535,6 +906,82 @@ Quince preguntas que puedes usar: ingresos por año, por país, por género musi
 
 - **¿Qué debe llevar una consulta en tu portafolio?**
   Un comentario con la pregunta y otro con el hallazgo.
+
+
+## Examen de la semana 1
+
+1. La tabla tiene 100 filas; 30 tienen `ciudad = 'Lorica'` y 10 tienen `ciudad` en NULL. ¿Cuántas devuelve `WHERE ciudad <> 'Lorica'`?
+   - a) 70
+   - b) Da error
+   - c) 60
+   - d) 30
+
+2. ¿Qué filas trae `WHERE sede = 'Norte' OR sede = 'Centro' AND anio > 2020`?
+   - a) Las de Norte posteriores a 2020 y todas las de Centro
+   - b) Todas las de Norte, y las de Centro posteriores a 2020
+   - c) Las de ambas sedes posteriores a 2020
+   - d) Todas las de ambas sedes
+
+3. Haces `pacientes LEFT JOIN sesiones` y agregas `WHERE sesiones.fecha >= '2026-06-01'`. ¿Qué pasa con los pacientes sin sesiones?
+   - a) Salen con 0 sesiones
+   - b) La consulta da error
+   - c) Salen con la fecha en NULL
+   - d) Desaparecen, porque su fecha es NULL y no cumple el filtro
+
+4. Unes 18 pacientes con 244 sesiones usando INNER JOIN por paciente. Hay 2 pacientes sin sesiones y toda sesión tiene paciente. ¿Cuántas filas salen?
+   - a) 262
+   - b) 244
+   - c) 18
+   - d) 246
+
+5. ¿Por qué `NOT IN (SELECT eps_id FROM pacientes)` puede devolver cero filas aunque haya EPS sin pacientes?
+   - a) Porque NOT IN no acepta subconsultas
+   - b) Porque IN solo funciona con texto
+   - c) Porque falta un DISTINCT
+   - d) Porque la lista contiene un NULL
+
+6. ¿Qué es una subconsulta correlacionada?
+   - a) La que está dentro de una CTE
+   - b) La que usa una columna de la consulta de afuera
+   - c) La que devuelve una sola fila
+   - d) La que une dos tablas
+
+7. Quieres solo las sedes con más de 50 sesiones. ¿Dónde va la condición?
+   - a) En `GROUP BY COUNT(*) > 50`
+   - b) En `ORDER BY COUNT(*) > 50`
+   - c) En `WHERE COUNT(*) > 50`
+   - d) En `HAVING COUNT(*) > 50`
+
+8. `SELECT 3 / 4` devuelve 0. ¿Por qué?
+   - a) Porque falta un ROUND
+   - b) Porque los dos números son enteros y la división también
+   - c) Porque 0.75 se redondea hacia abajo por seguridad
+   - d) Porque SQL no divide
+
+9. Norte tiene 90 sesiones con promedio 1.40 y Centro 10 con promedio 1.00. ¿Cuál es el promedio general?
+   - a) 1.20
+   - b) 1.36
+   - c) 1.24
+   - d) 1.40
+
+10. El enunciado dice "incluidos los pacientes que no tienen sesiones". ¿Qué te está pidiendo?
+   - a) INNER JOIN y `COUNT(*)`
+   - b) CROSS JOIN
+   - c) LEFT JOIN y `COUNT(*)`
+   - d) LEFT JOIN desde pacientes y `COUNT(s.id)`
+
+**Respuestas**
+
+- 1c: Las 10 filas con NULL dan "desconocido" y no pasan: 100 - 30 - 10 = 60.
+- 2b: `AND` se resuelve antes que `OR`. Para lo segundo hacen falta paréntesis.
+- 3d: El filtro sobre la tabla derecha debe ir en el ON si quieres conservar las filas sin pareja.
+- 4b: En una relación uno a varios, el resultado tiene las filas del lado "varios".
+- 5d: Comparar con NULL da "desconocido" en todos los casos. `NOT EXISTS` no tiene ese problema.
+- 6b: Depende de cada fila externa. Funciona, pero puede ser lenta en tablas grandes.
+- 7d: WHERE filtra filas antes de agrupar. HAVING filtra grupos ya formados.
+- 8b: Escribe `3.0 / 4` o `100.0 * a / b` para obtener decimales.
+- 9b: (90 × 1.40 + 10 × 1.00) / 100 = 1.36. Promediar los dos promedios da 1.20, que está mal.
+- 10d: Con `COUNT(*)`, quien no tiene sesiones contaría 1. `COUNT(s.id)` da 0.
 
 
 # Semana 2: SQL avanzado: window functions y optimización
@@ -584,6 +1031,48 @@ WHERE o.puesto <= 2
 ORDER BY p.nombre, o.puesto;
 ```
 
+### Más a fondo
+#### GROUP BY y ventana, lado a lado
+```sql
+SELECT id, paciente_id, ktv,
+       ROUND(AVG(ktv) OVER (PARTITION BY paciente_id), 3)       AS prom_paciente,
+       ROUND(ktv - AVG(ktv) OVER (PARTITION BY paciente_id), 3) AS diferencia,
+       COUNT(*) OVER ()                                         AS total_filas
+FROM sesiones
+WHERE paciente_id IN (1, 2) AND ktv IS NOT NULL
+ORDER BY paciente_id, id;
+```
+Cada sesión conserva su fila y al lado aparece el promedio de su paciente. Con GROUP BY tendrías solo 2 filas y no podrías calcular la diferencia. `OVER ()` vacío significa "toda la tabla".
+
+#### Porcentaje del total en una línea
+`100.0 * SUM(costo) / SUM(SUM(costo)) OVER ()`. Parece raro, pero se lee por partes: el `SUM(costo)` de adentro es el total del grupo; la ventana de afuera suma esos totales. Es la forma más corta de sacar la participación de cada grupo.
+
+```sql
+SELECT m.sede, SUM(s.costo) AS costo,
+       ROUND(100.0 * SUM(s.costo) / SUM(SUM(s.costo)) OVER (), 1) AS pct
+FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id
+GROUP BY m.sede;
+```
+
+#### El orden completo, ahora con ventanas
+FROM, WHERE, GROUP BY, HAVING, **ventanas**, SELECT, ORDER BY, LIMIT. Las ventanas van casi al final. Por eso:
+- Pueden usar agregados (`RANK() OVER (ORDER BY COUNT(*) DESC)`).
+- No se pueden usar en WHERE ni en HAVING.
+
+#### Empates: decide, no adivines
+Con ROW_NUMBER, si dos filas empatan, el motor elige una al azar y mañana puede elegir la otra. Agrega siempre un criterio de desempate único: `ORDER BY ktv DESC, id`.
+
+*"Los 3 mejores vendedores"* con empate en el tercer puesto: ¿quieres 3 personas o 4? Si la respuesta es "exactamente 3", ROW_NUMBER. Si es "todos los que merecen el podio", RANK. Pregúntalo en la entrevista: demuestra que entiendes el problema.
+
+#### NTILE para segmentar
+`NTILE(4) OVER (ORDER BY gasto DESC)` marca con 1 al cuarto que más gasta. Se usa para segmentar clientes o pacientes por riesgo. Si las filas no se reparten exactas, los primeros grupos quedan con una más.
+
+### Errores comunes
+- **Filtrar la ventana en WHERE** (`WHERE ROW_NUMBER() ... = 1`). Va en una CTE y se filtra afuera.
+- **Olvidar `PARTITION BY`.** El ranking sale sobre toda la tabla, no por grupo.
+- **Usar ROW_NUMBER con empates sin desempate.** El resultado cambia entre ejecuciones.
+- **NULL de primero.** En PostgreSQL, `ORDER BY x DESC` pone los NULL arriba. Agrega `NULLS LAST` o fíltralos.
+
 ### Ejercicios
 
 **Ejercicio.** Muestra `nombre`, `fecha_nacimiento` y el puesto por edad (`puesto`, 1 = mayor edad) de todos los pacientes.
@@ -617,6 +1106,31 @@ WITH c AS (
 r AS (
   SELECT *, ROW_NUMBER() OVER (PARTITION BY sede ORDER BY n DESC) AS puesto FROM c)
 SELECT sede, maquina_id, n FROM r WHERE puesto = 1;
+```
+
+**Ejercicio.** Por cada mes, el paciente con mayor costo total. Columnas: `mes` (`2026-01`), `paciente_id`, `total`. Si hay empate, gana el `paciente_id` menor.
+
+**Solución.** 
+```sql
+WITH t AS (
+  SELECT strftime('%Y-%m', fecha) AS mes, paciente_id, SUM(costo) AS total
+  FROM sesiones GROUP BY mes, paciente_id
+), r AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY mes ORDER BY total DESC, paciente_id) AS n
+  FROM t
+)
+SELECT mes, paciente_id, total FROM r WHERE n = 1;
+```
+
+**Ejercicio.** Muestra cada `complicacion` (sin las vacías), su conteo `n` y su porcentaje `pct` sobre todas las complicaciones, con 1 decimal.
+
+**Solución.** 
+```sql
+SELECT complicacion, COUNT(*) AS n,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) AS pct
+FROM sesiones
+WHERE complicacion IS NOT NULL
+GROUP BY complicacion;
 ```
 
 ### Pasos de hoy
@@ -680,6 +1194,44 @@ FROM mensual;
 ```
 `strftime` es de SQLite. En PostgreSQL sería `DATE_TRUNC('month', fecha)`. Lo ves el viernes.
 
+### Más a fondo
+#### El marco, paso a paso
+El marco dice qué filas entran en el cálculo, contando desde la fila actual.
+
+| Marco | Significa |
+|---|---|
+| `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | desde la primera hasta esta (acumulado) |
+| `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` | esta y las 2 anteriores (media móvil de 3) |
+| `ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING` | la de antes, esta y la siguiente |
+| `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | todas las del grupo |
+
+#### El marco escondido: ROWS y RANGE
+Si escribes `SUM(x) OVER (ORDER BY fecha)` sin marco, SQL usa **RANGE**, que trata las filas con la misma fecha como una sola. Si hay 3 sesiones el mismo día, las tres muestran el mismo acumulado. Si quieres que avance fila por fila, escribe el marco con ROWS y desempata:
+
+```sql
+SELECT fecha, id, costo,
+  SUM(costo) OVER (ORDER BY fecha)                                       AS con_range,
+  SUM(costo) OVER (ORDER BY fecha, id
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)     AS con_rows
+FROM sesiones ORDER BY fecha, id LIMIT 8;
+```
+Mira las filas del 7 de enero: ahí se ve la diferencia.
+
+#### LAG con más argumentos
+`LAG(x, 2, 0)` trae el valor de **2** filas atrás y, si no existe, devuelve 0. Úsalo con cuidado: un 0 inventado produce variaciones falsas. Para mostrar un texto en la primera fila, mejor `COALESCE(CAST(... AS TEXT), 'sin dato')` solo en la capa de presentación.
+
+#### FIRST_VALUE y LAST_VALUE
+`FIRST_VALUE(peso_pre) OVER (PARTITION BY paciente_id ORDER BY fecha)` trae el primer peso de cada paciente en todas sus filas. Sirve para comparar contra el inicio. `LAST_VALUE` engaña: con el marco por defecto llega solo hasta la fila actual, así que devuelve la misma fila. Necesita el marco completo, o usa FIRST_VALUE con el orden invertido.
+
+#### Un patrón de entrevista: rachas
+*"¿Cuántas sesiones seguidas sin complicación?"* se resuelve con dos numeraciones: una de todas las filas y otra solo de las del mismo tipo. La resta de las dos es constante dentro de cada racha. Con reconocer el nombre, **gaps and islands** (huecos e islas), y la idea de la resta, ya vas adelante.
+
+### Errores comunes
+- **LAG sin PARTITION BY.** La primera sesión de un paciente se compara con la última de otro. No da error y el dato queda mal.
+- **Comparar meses que no son seguidos.** Si falta marzo, LAG compara abril con febrero. Rellena la serie antes.
+- **Media móvil al comienzo.** Las 2 primeras filas promedian menos datos. Dilo o quítalas.
+- **Porcentaje sobre un valor anterior de 0.** Usa `NULLIF(anterior, 0)`.
+
 ### Ejercicios
 
 **Ejercicio.** Para el paciente 1, muestra `fecha` y `dias`: los días que pasaron desde su sesión anterior. (En SQLite, `julianday(fecha)` convierte la fecha en número de días.)
@@ -708,6 +1260,32 @@ SELECT fecha, peso_pre,
   ROUND(AVG(peso_pre) OVER (ORDER BY fecha
         ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 2) AS media3
 FROM sesiones WHERE paciente_id = 2;
+```
+
+**Ejercicio.** Para el paciente 1, muestra `fecha`, `peso_post` y `desde_inicio`: la diferencia entre su `peso_post` actual y el de su primera sesión, con 1 decimal.
+
+**Solución.** 
+```sql
+SELECT fecha, peso_post,
+       ROUND(peso_post - FIRST_VALUE(peso_post) OVER (ORDER BY fecha, id), 1) AS desde_inicio
+FROM sesiones
+WHERE paciente_id = 1;
+```
+
+**Ejercicio.** Muestra los meses (`mes`, `variacion`) en los que el costo total **bajó** frente al mes anterior. `variacion` en porcentaje, con 1 decimal.
+
+**Solución.** 
+```sql
+WITH m AS (
+  SELECT strftime('%Y-%m', fecha) AS mes, SUM(costo) AS total
+  FROM sesiones GROUP BY mes
+), v AS (
+  SELECT mes, 100.0 * (total - LAG(total) OVER (ORDER BY mes))
+              / LAG(total) OVER (ORDER BY mes) AS variacion
+  FROM m
+)
+SELECT mes, ROUND(variacion, 1) AS variacion
+FROM v WHERE variacion < 0;
 ```
 
 ### Pasos de hoy
@@ -777,6 +1355,61 @@ GROUP BY p.id, p.nombre;
 SELECT * FROM resumen_paciente WHERE ktv < 1.35;
 ```
 
+### Más a fondo
+#### Crear, usar y borrar una vista
+```sql
+CREATE VIEW v_sesion AS
+SELECT s.id, s.fecha, p.nombre AS paciente, m.sede, m.modelo,
+       ROUND(s.peso_pre - s.peso_post, 1) AS kg, s.ktv
+FROM sesiones s
+JOIN pacientes p ON p.id = s.paciente_id
+JOIN maquinas  m ON m.id = s.maquina_id;
+
+SELECT sede, ROUND(AVG(kg), 2) AS kg_prom FROM v_sesion GROUP BY sede;
+```
+Los JOIN quedan escritos una vez y todo el equipo usa la misma definición de "kg retirados". Para cambiarla: `CREATE OR REPLACE VIEW` en PostgreSQL. Para quitarla: `DROP VIEW v_sesion`, que no borra ningún dato.
+
+#### Vista, materializada o tabla temporal
+| | Guarda datos | Siempre al día | Cuándo |
+|---|---|---|---|
+| Vista | no | sí | lógica compartida, consultas rápidas |
+| Materializada | sí | no, hay que refrescar | consulta pesada que se lee mucho |
+| Tabla temporal | sí, hasta cerrar sesión | no | un paso intermedio de un proceso largo |
+| CTE | no | sí | una sola consulta |
+
+En PostgreSQL, `REFRESH MATERIALIZED VIEW CONCURRENTLY nombre` la actualiza sin bloquear a quien la lee, pero exige un índice único.
+
+#### Seguridad con vistas
+Puedes dar permiso sobre la vista y no sobre la tabla. Un analista ve edad y diagnóstico, pero no nombre ni teléfono. En salud es una herramienta real de protección de datos.
+
+#### La recursión, vuelta por vuelta
+| Vuelta | Entra | Encuentra |
+|---|---|---|
+| base | nadie | Marta (directora) |
+| 1 | Marta | Iván, Lucía |
+| 2 | Iván, Lucía | Diego, Sara, Raúl |
+| 3 | Diego, Sara, Raúl | Nora, Tomás |
+| 4 | Nora, Tomás | nadie: termina |
+
+Cada vuelta usa **solo** lo que encontró la anterior. Guardar el camino ayuda a leer el resultado y a detectar ciclos:
+
+```sql
+WITH RECURSIVE o AS (
+  SELECT id, nombre, nombre AS camino, 1 AS nivel FROM personal WHERE jefe_id IS NULL
+  UNION ALL
+  SELECT p.id, p.nombre, o.camino || ' > ' || p.nombre, o.nivel + 1
+  FROM personal p JOIN o ON p.jefe_id = o.id WHERE o.nivel < 10
+)
+SELECT nivel, camino FROM o ORDER BY camino;
+```
+En bioinformática el mismo patrón recorre la Gene Ontology: términos que son hijos de otros términos.
+
+### Errores comunes
+- **Creer que una vista acelera la consulta.** Ejecuta lo mismo cada vez. Quien acelera es la materializada.
+- **Vistas sobre vistas sobre vistas.** Cuando algo falla, nadie sabe en cuál capa.
+- **Olvidar refrescar la materializada.** El tablero muestra datos de la semana pasada y nadie lo nota.
+- **Recursión sin tope.** Un ciclo en los datos la deja corriendo para siempre. Pon un límite de nivel.
+
 ### Ejercicios
 
 **Ejercicio.** Con una CTE recursiva, genera los números del 1 al 5 en una columna `n`.
@@ -799,6 +1432,20 @@ WITH RECURSIVE equipo AS (
   UNION ALL
   SELECT p.id, p.nombre FROM personal p JOIN equipo e ON p.jefe_id = e.id)
 SELECT nombre FROM equipo;
+```
+
+**Ejercicio.** Con una CTE recursiva, muestra `nombre` y `nivel` de cada persona del equipo (la directora es nivel 1).
+
+**Solución.** 
+```sql
+WITH RECURSIVE o AS (
+  SELECT id, nombre, 1 AS nivel FROM personal WHERE jefe_id IS NULL
+  UNION ALL
+  SELECT p.id, p.nombre, o.nivel + 1
+  FROM personal p JOIN o ON p.jefe_id = o.id
+  WHERE o.nivel < 10
+)
+SELECT nombre, nivel FROM o;
 ```
 
 ### Pasos de hoy
@@ -859,6 +1506,51 @@ SELECT * FROM sesiones WHERE fecha = '2026-03-10';
 ```
 Primero dice `SCAN sesiones`. Después, `SEARCH sesiones USING INDEX idx_fecha`.
 
+### Más a fondo
+#### Leer un plan de PostgreSQL
+```texto
+Sort  (cost=812.3..815.1 rows=1120)  (actual time=9.2..9.3 rows=980 loops=1)
+  ->  Hash Join  (cost=30.5..755.2 rows=1120)  (actual time=0.4..8.1 rows=980 loops=1)
+        ->  Seq Scan on sesiones  (cost=0..690 rows=1120)  (actual time=0.1..6.9 rows=980)
+              Filter: (fecha >= '2026-03-01')
+              Rows Removed by Filter: 39020
+        ->  Hash
+              ->  Seq Scan on pacientes  (rows=1800)
+```
+Se lee **de adentro hacia afuera**, empezando por lo que tiene más sangría:
+1. Recorre toda `sesiones` y descarta 39.020 de 40.000 filas. **Ahí está el problema**: lee 40 veces lo que necesita.
+2. Carga `pacientes` en memoria y une (*Hash Join*).
+3. Ordena.
+
+Tres cosas que mirar siempre: qué paso consume más tiempo, *Rows Removed by Filter* muy grande, y si las filas **estimadas** se alejan mucho de las reales (estadísticas viejas: ejecuta `ANALYZE tabla`).
+
+#### Tipos de unión que verás
+- **Nested Loop**: por cada fila busca en la otra. Bueno con pocas filas y un índice.
+- **Hash Join**: arma una tabla en memoria. Bueno con tablas medianas y grandes.
+- **Merge Join**: las dos ordenadas por la clave, y las recorre a la par.
+
+#### Índice compuesto y su orden
+Un índice sobre `(paciente_id, fecha)` funciona como una guía telefónica ordenada por apellido y luego por nombre. Sirve para buscar por paciente, y por paciente más fecha. **No** sirve para buscar solo por fecha, igual que no puedes buscar solo por nombre en la guía. Pon primero la columna que filtras con `=`.
+
+```sql
+CREATE INDEX idx_pac_fecha ON sesiones(paciente_id, fecha);
+EXPLAIN QUERY PLAN SELECT ktv FROM sesiones WHERE paciente_id = 3 AND fecha > '2026-03-01';
+```
+Cambia el filtro para que use solo `fecha` y ejecuta: vuelve el SCAN.
+
+#### Índice que cubre
+Si el índice contiene **todas** las columnas que pides, el motor ni toca la tabla. Lo verás como *Index Only Scan* o *COVERING INDEX*. Es otra razón para no usar `SELECT *`.
+
+#### A veces el recorrido completo es lo correcto
+Si vas a leer la mitad de la tabla, ir por el índice es más lento que leerla de corrido. El motor lo sabe y lo ignora. No es un error.
+
+### Errores comunes
+- **Optimizar sin medir.** Primero EXPLAIN ANALYZE, después cambios, y vuelve a medir.
+- **Indexar todas las columnas.** Cada INSERT se vuelve más lento y el disco crece.
+- **`WHERE LOWER(email) = 'x'` con índice en `email`.** La función lo anula. En PostgreSQL puedes crear el índice sobre `LOWER(email)`.
+- **Ejecutar `EXPLAIN ANALYZE` sobre un DELETE.** ¡Sí lo ejecuta! Hazlo dentro de una transacción y luego ROLLBACK.
+- **Comparar texto con número** (`WHERE codigo = 123` si es texto). La conversión puede anular el índice.
+
 ### Ejercicios
 
 **Ejercicio.** Esta consulta no puede usar el índice de fecha: `SELECT id FROM sesiones WHERE strftime('%Y-%m', fecha) = '2026-04'`. Reescríbela con un rango para que sí pueda.
@@ -876,6 +1568,14 @@ WHERE fecha >= '2026-04-01' AND fecha < '2026-05-01';
 2. Reviso si hay recorridos completos sobre tablas grandes en columnas de WHERE o JOIN.
 3. Reviso la consulta: SELECT *, funciones sobre la columna filtrada, JOIN que multiplican filas.
 4. Aplico un cambio a la vez (índice o reescritura) y mido de nuevo.
+
+**Ejercicio.** Tienes un índice en `(sede, fecha)`. ¿Cuáles de estas consultas lo aprovechan bien? (a) `WHERE sede = 'Norte'`; (b) `WHERE fecha > '2026-01-01'`; (c) `WHERE sede = 'Norte' AND fecha > '2026-01-01'`.
+
+**Solución.** La (a) y la (c). La (b) no, porque el índice está ordenado primero por sede. Para (b) harías otro índice sobre `fecha`.
+
+**Ejercicio.** El plan dice *rows=10* estimadas y *rows=250000* reales. ¿Qué pasó y qué haces?
+
+**Solución.** Las estadísticas de la tabla están viejas y el motor eligió un camino pensado para 10 filas (casi siempre un Nested Loop). Ejecuta `ANALYZE tabla` y vuelve a mirar el plan.
 
 ### Pasos de hoy
 - [ ] Ejecuta los dos bloques del ejemplo y compara.
@@ -936,6 +1636,55 @@ LEFT JOIN sesiones s ON s.fecha = d.dia
 GROUP BY d.dia ORDER BY d.dia;
 ```
 
+### Más a fondo
+#### Los tipos de fecha
+| Tipo | Guarda | Ejemplo |
+|---|---|---|
+| `DATE` | solo el día | 2026-03-10 |
+| `TIME` | solo la hora | 14:30:00 |
+| `TIMESTAMP` | día y hora, sin zona | 2026-03-10 14:30 |
+| `TIMESTAMPTZ` | un instante exacto, con zona | 2026-03-10 14:30-05 |
+
+Para eventos (una cita, un ingreso) usa `TIMESTAMPTZ`. Para fechas de calendario (nacimiento), `DATE`. Guardar un nacimiento con hora y zona puede correrlo un día.
+
+Convertir UTC a hora de Colombia en PostgreSQL: `fecha_utc AT TIME ZONE 'America/Bogota'`. Colombia es UTC-5 todo el año, sin horario de verano, pero escribe el nombre de la zona y no "-5": si trabajas con otro país, el cambio de horario se maneja solo.
+
+#### Mismo mes del año anterior
+Dos formas. Con LAG de 12 filas, **solo si no falta ningún mes**. O con un self join, que es más seguro:
+
+```sql
+WITH m AS (
+  SELECT DATE_TRUNC('month', fecha) AS mes, SUM(costo) AS total
+  FROM sesiones GROUP BY 1)
+SELECT a.mes, a.total, b.total AS hace_un_anio,
+       ROUND(100.0 * (a.total - b.total) / b.total, 1) AS pct
+FROM m a
+LEFT JOIN m b ON b.mes = a.mes - INTERVAL '1 year';
+```
+¿Por qué comparar contra el año anterior y no contra el mes pasado? Porque diciembre siempre es distinto de noviembre. Comparar contra el mismo mes quita la **estacionalidad**.
+
+#### Edad exacta
+Restar años no basta: alguien nacido en diciembre todavía no cumple. En PostgreSQL, `EXTRACT(YEAR FROM AGE(nacimiento))`. En SQLite:
+
+```sql
+SELECT nombre, fecha_nacimiento,
+       CAST(strftime('%Y', '2026-06-30') - strftime('%Y', fecha_nacimiento)
+            - (strftime('%m-%d', '2026-06-30') < strftime('%m-%d', fecha_nacimiento)) AS INT) AS edad
+FROM pacientes ORDER BY edad DESC LIMIT 6;
+```
+La comparación del final vale 1 si todavía no ha cumplido, y resta ese año.
+
+#### Generar la serie de meses en cada motor
+- PostgreSQL: `generate_series('2026-01-01'::date, '2026-12-01', '1 month')`
+- SQL Server y SQLite: CTE recursiva, como viste hoy.
+- En una empresa suele existir una **tabla de calendario** ya hecha, con festivos y semanas. Pregunta por ella antes de crear la tuya.
+
+### Errores comunes
+- **Fechas guardadas como texto en formato `10/03/2026`.** Se ordenan mal y nadie sabe si es marzo u octubre. Usa siempre `AAAA-MM-DD`.
+- **Agrupar solo por mes, sin año.** Junta enero de 2025 con enero de 2026.
+- **`BETWEEN` con hora.** El último día queda casi por fuera. Usa `>=` y `<` del día siguiente.
+- **Comparar un mes a medias con uno completo.** Corta los dos en el mismo día.
+
 ### Ejercicios
 
 **Ejercicio.** Agrupa el costo por trimestre. Muestra `trimestre` (1 o 2) y `total`. Pista: `(mes + 2) / 3`, con el mes convertido a entero: `CAST(strftime('%m', fecha) AS INTEGER)`.
@@ -963,6 +1712,19 @@ GROUP BY p.id, p.nombre, p.fecha_ingreso;
 ```sql
 SELECT strftime('%w', fecha) AS dia, COUNT(*) AS n
 FROM sesiones GROUP BY dia;
+```
+
+**Ejercicio.** Muestra los días hábiles de la primera semana de junio de 2026 (del 1 al 5) en los que **no** hubo sesiones. Columna `dia`.
+
+**Solución.** Serie de fechas y LEFT JOIN, y me quedo con los que no tienen pareja.
+```sql
+WITH RECURSIVE d AS (
+  SELECT '2026-06-01' AS dia
+  UNION ALL SELECT date(dia, '+1 day') FROM d WHERE dia < '2026-06-05'
+)
+SELECT d.dia FROM d
+LEFT JOIN sesiones s ON s.fecha = d.dia
+WHERE s.id IS NULL;
 ```
 
 ### Pasos de hoy
@@ -1024,6 +1786,45 @@ SELECT paciente_id, fecha FROM (
 ```
 Sin filas: las dos versiones coinciden.
 
+### Más a fondo
+#### Refactorizar con seguridad, en 5 pasos
+1. Guarda el resultado de la versión vieja (o déjala en una CTE).
+2. Escribe la nueva.
+3. Compara con `EXCEPT` en los **dos** sentidos, y compara también el número de filas, porque EXCEPT quita duplicados.
+4. Mira el plan de las dos.
+5. Anota en el README qué cambió, cuánto mejoró y por qué.
+
+#### Qué escribir en el README
+```markdown
+## Reporte mensual: antes y después
+| | Antes | Después |
+|---|---|---|
+| Líneas | 48 | 21 |
+| Tiempo (EXPLAIN ANALYZE, mediana de 5) | 310 ms | 42 ms |
+| Recorridos completos | 3 | 1 |
+
+**Qué cambié.** Tres subconsultas que leían la misma tabla pasaron a una CTE.
+**Por qué.** Cada una recorría `sesiones` completa.
+**Cómo lo comprobé.** EXCEPT vacío en los dos sentidos y mismo número de filas.
+```
+Mide de verdad y pon **tus** números. Mide 5 veces y usa la mediana: la primera suele ser más lenta porque los datos aún no están en memoria.
+
+#### Más diferencias con SQL Server
+| PostgreSQL | SQL Server |
+|---|---|
+| `LIMIT 10 OFFSET 20` | `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY` |
+| `x::int` | `CAST(x AS INT)` |
+| `f + INTERVAL '7 days'` | `DATEADD(day, 7, f)` |
+| `STRING_AGG(x, ', ')` | igual, desde 2017 |
+| `GREATEST(a, b)` | desde 2022; antes, CASE |
+| `BOOLEAN` | `BIT` (0 y 1) |
+| `ILIKE` | `LIKE` (según la configuración) |
+
+### Errores comunes
+- **Decir "ahora es más rápido" sin medir.** Pon el número y cómo lo tomaste.
+- **Comparar solo el número de filas.** Pueden coincidir y tener valores distintos.
+- **Hacer la consulta más corta pero ilegible.** Corto no es mejor si nadie la puede mantener.
+
 ### Pasos de hoy
 - [ ] Elige 5 consultas de tu proyecto Chinook y reescríbelas con CTE o funciones de ventana.
 - [ ] Comprueba con EXCEPT que la versión nueva da lo mismo que la vieja.
@@ -1045,6 +1846,82 @@ Sin filas: las dos versiones coinciden.
 
 - **¿Qué es refactorizar?**
   Mejorar la forma del código sin cambiar el resultado.
+
+
+## Examen de la semana 2
+
+1. Los valores son 50, 40, 40, 30. ¿Qué da `RANK()` ordenando de mayor a menor?
+   - a) 1, 2, 3, 4
+   - b) 1, 1, 2, 3
+   - c) 1, 2, 2, 3
+   - d) 1, 2, 2, 4
+
+2. ¿Por qué no puedes escribir `WHERE ROW_NUMBER() OVER (...) = 1`?
+   - a) Porque falta PARTITION BY
+   - b) Porque las ventanas se calculan después del WHERE
+   - c) Porque WHERE no acepta números
+   - d) Porque ROW_NUMBER solo va con GROUP BY
+
+3. Calculas `LAG(ktv) OVER (ORDER BY fecha)` con varios pacientes en la tabla. ¿Qué está mal?
+   - a) LAG necesita GROUP BY
+   - b) Falta PARTITION BY: compara sesiones de pacientes distintos
+   - c) Nada, está bien
+   - d) LAG no acepta decimales
+
+4. ¿Qué calcula `AVG(x) OVER (ORDER BY mes ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)`?
+   - a) El promedio de los próximos dos meses
+   - b) El promedio de todos los meses
+   - c) El promedio de los dos meses anteriores, sin este
+   - d) El promedio de este mes y los dos anteriores
+
+5. Un tablero lee una vista materializada y muestra datos de ayer. ¿Por qué?
+   - a) Porque las vistas siempre van un día atrás
+   - b) Porque falta un índice
+   - c) Porque guarda el resultado y no se ha refrescado
+   - d) Porque la consulta tiene un error
+
+6. ¿Cuáles son las dos partes de una CTE recursiva?
+   - a) El SELECT y el HAVING
+   - b) El índice y la clave
+   - c) El caso base y el paso recursivo, unidos por UNION ALL
+   - d) La vista y la tabla
+
+7. ¿Qué diferencia hay entre EXPLAIN y EXPLAIN ANALYZE en PostgreSQL?
+   - a) ANALYZE crea los índices que faltan
+   - b) EXPLAIN la ejecuta y ANALYZE no
+   - c) Son lo mismo
+   - d) ANALYZE ejecuta la consulta y da tiempos reales
+
+8. Hay un índice en `(paciente_id, fecha)`. ¿Qué filtro **no** lo aprovecha?
+   - a) `WHERE paciente_id = 4 AND fecha > '2026-05-01'`
+   - b) `WHERE fecha = '2026-05-01'`
+   - c) `WHERE paciente_id = 4`
+   - d) `WHERE paciente_id = 4 AND fecha = '2026-05-01'`
+
+9. En una columna con fecha y hora, ¿cuál es la forma segura de filtrar marzo?
+   - a) `LIKE '2026-03%'`
+   - b) `= '2026-03'`
+   - c) `BETWEEN '2026-03-01' AND '2026-03-31'`
+   - d) `>= '2026-03-01' AND < '2026-04-01'`
+
+10. Compruebas que dos consultas dan lo mismo con `A EXCEPT B` y sale vacío. ¿Ya terminaste?
+   - a) Sí
+   - b) No: hay que usar UNION
+   - c) No: EXCEPT solo compara la primera columna
+   - d) No: falta `B EXCEPT A` y comparar el número de filas
+
+**Respuestas**
+
+- 1d: RANK deja el hueco después del empate. DENSE_RANK daría 1, 2, 2, 3.
+- 2b: Se numera en una CTE y se filtra afuera.
+- 3b: La consulta corre sin error, y eso la hace peligrosa.
+- 4d: Es una media móvil de 3 periodos.
+- 5c: La vista normal se ejecuta cada vez; la materializada guarda una copia.
+- 6c: El caso base arranca; el paso usa lo encontrado en la vuelta anterior.
+- 7d: Por eso, cuidado con usarlo sobre un DELETE o un UPDATE.
+- 8b: Está ordenado primero por paciente. Sin esa columna, no sirve.
+- 9d: BETWEEN corta a las 00:00 del 31 y pierde casi todo ese día.
+- 10d: Si B tiene filas de más, el primer EXCEPT no lo muestra, y EXCEPT además quita duplicados.
 
 
 # Semana 3: Estadística aplicada: repaso profundo
@@ -1091,6 +1968,52 @@ print("IC 95%:", round(muestra.mean() - 1.96*ee, 1), "a", round(muestra.mean() +
 ```
 La dispersión de las medias coincide con la fórmula del error estándar.
 
+### Más a fondo
+#### Tres distribuciones distintas que se confunden
+1. **De la población**: todos los valores que existen. Casi nunca la ves completa.
+2. **De tu muestra**: los datos que tienes. Se parece a la población.
+3. **Muestral de la media**: lo que obtendrías si repitieras el estudio miles de veces y anotaras la media de cada uno. Es la que tiene forma de campana y la que da el error estándar.
+
+El teorema central del límite habla de la **tercera**. No dice que tus datos se vuelvan normales por tener muchos.
+
+#### ¿Cuántos datos son "suficientes"?
+La regla de 30 es orientativa. Con datos casi simétricos, 15 bastan. Con datos muy asimétricos (costos hospitalarios, días de estancia) puedes necesitar 100 o más. Ante la duda, simula o usa la mediana.
+
+#### Usar binomial y Poisson
+```python
+from scipy.stats import binom, poisson
+# Binomial: el 15% de las sesiones se complica. En 20 sesiones...
+print("P(exactamente 3):", round(binom.pmf(3, 20, .15), 3))
+print("P(6 o más):      ", round(binom.sf(5, 20, .15), 3))   # sf(5) = P(X > 5)
+# Poisson: 2 infecciones por mes en promedio. ¿Es raro ver 6?
+print("P(6 o más en un mes):", round(poisson.sf(5, 2), 4))
+```
+El último número es cerca de 1.7%. Si en un mes aparecen 6 infecciones cuando el promedio es 2, difícilmente es casualidad: hay que investigar. Así se detecta un brote.
+
+- Binomial: hay un número **fijo** de intentos y cada uno sale sí o no.
+- Poisson: cuentas eventos en un periodo, sin un máximo claro.
+
+#### Intervalo de confianza con pocos datos
+El 1.96 viene de la normal. Con muestras pequeñas se usa la **t de Student**, que da intervalos más anchos: con 10 datos el número es 2.26. En la práctica:
+
+```python
+import numpy as np
+from scipy import stats
+ktv = np.array([1.25, 1.33, 1.34, 1.41, 1.18, 1.29, 1.52, 1.37, 1.30, 1.44])
+ee = stats.sem(ktv)
+print("media:", ktv.mean().round(3), " error estándar:", ee.round(3))
+print("IC 95%:", np.round(stats.t.interval(.95, len(ktv)-1, ktv.mean(), ee), 3))
+```
+
+#### Bootstrap: un intervalo sin fórmulas
+Sacas muchas muestras **de tu propia muestra**, con reemplazo, calculas la estadística en cada una y te quedas con los percentiles 2.5 y 97.5. Sirve para la mediana, un cociente o cualquier cosa que no tenga fórmula.
+
+### Errores comunes
+- **Mostrar barras de error sin decir qué son.** DE, EE o IC cambian por completo la lectura.
+- **Usar el EE para que el gráfico se vea "más limpio".** Si quieres mostrar la variación entre pacientes, es la DE.
+- **"Con n mayor a 30 los datos ya son normales".** Los datos no; la media muestral sí se acerca.
+- **Dividir la DE entre n** en vez de entre la raíz de n. Para reducir el error a la mitad necesitas 4 veces más datos.
+
 ### Ejercicios
 
 **Ejercicio.** Una muestra de 100 pacientes tiene media de presión 130 y DE de 15. Calcula a mano el error estándar y el IC del 95%.
@@ -1104,6 +2027,20 @@ La dispersión de las medias coincide con la fórmula del error estándar.
 **Ejercicio.** Distingue: "La glucosa promedio es 110 ± 25" y "es 110 ± 2". ¿Cuál es DE y cuál EE?
 
 **Solución.** ± 25 describe la variación entre personas: DE. ± 2 describe la precisión de la media: EE. Un artículo debe decir cuál usa.
+
+**Ejercicio.** Completa la función `ic95(x)`: recibe una lista de números y devuelve una tupla `(bajo, alto)` con el IC del 95% de la media usando la t de Student.
+
+**Solución.** 
+```python
+import numpy as np
+from scipy import stats
+
+def ic95(x):
+    x = np.array(x)
+    ee = stats.sem(x)                       # DE con ddof=1 entre raíz de n
+    t = stats.t.ppf(.975, len(x) - 1)
+    return (x.mean() - t * ee, x.mean() + t * ee)
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia el tamaño de muestra (10, 50, 200). Anota qué pasa.
@@ -1185,6 +2122,48 @@ print("Si la tratas como independiente p =", round(stats.ttest_ind(antes, despue
 ```
 Con los mismos datos, elegir mal la prueba esconde el efecto.
 
+### Más a fondo
+#### Cómo se plantea, con palabras y con símbolos
+Pregunta: *¿el filtro nuevo mejora el Kt/V?*
+- H0: la media con el filtro nuevo es igual a la del actual.
+- H1: es distinta (prueba de **dos colas**).
+
+Usa una cola (H1: "es mayor") solo si lo decidiste **antes** y si un resultado en contra de verdad no te importa. En salud casi siempre te importa que empeore, así que son dos colas.
+
+#### Alfa 0.05 es una costumbre
+No hay nada mágico en 0.05. Lo propuso Ronald Fisher hace un siglo como guía cómoda. En genómica se usan límites mucho más estrictos, y en un estudio exploratorio se puede aceptar 0.10. Un p de 0.049 y uno de 0.051 cuentan prácticamente la misma historia: reporta el valor exacto y el intervalo, no solo "significativo".
+
+#### Los supuestos y qué hacer con cada uno
+| Supuesto | Cómo mirarlo | Si falla |
+|---|---|---|
+| Independencia | cómo se tomaron los datos | cambia el análisis (pareado, modelo mixto). Es el más grave |
+| Normalidad | histograma, gráfico Q-Q | con más de 30 por grupo importa poco; si no, Mann-Whitney |
+| Varianzas iguales | comparar las DE | usa Welch, que no lo exige |
+
+No decidas solo con la prueba de Shapiro: con pocos datos no detecta nada y con muchos detecta diferencias sin importancia. Mira el gráfico.
+
+#### Los tres t-test en código
+```python
+import numpy as np
+from scipy import stats
+rng = np.random.default_rng(5)
+antes   = rng.normal(1.30, .12, 25)
+despues = antes + rng.normal(.05, .06, 25)          # las mismas personas
+print("Contra un valor fijo (1.2): p =", stats.ttest_1samp(antes, 1.2).pvalue.round(4))
+print("Pareado (correcto):         p =", stats.ttest_rel(despues, antes).pvalue.round(4))
+print("Independiente (mal usado):  p =", stats.ttest_ind(despues, antes, equal_var=False).pvalue.round(4))
+```
+Mismos datos, dos respuestas. El pareado compara a cada persona **consigo misma** y quita la variación entre personas, por eso ve el efecto. Usar la prueba equivocada te puede costar el hallazgo.
+
+#### El intervalo dice más que el p
+"La diferencia es 8 mmHg, IC 95% de 3 a 13" te da el tamaño, la precisión y la significancia (no incluye el 0) en una sola frase.
+
+### Errores comunes
+- **"p = 0.03 significa 3% de probabilidad de que sea azar".** No. Es la probabilidad de datos así **si** no hubiera efecto.
+- **Tratar 5 mediciones del mismo paciente como 5 pacientes.** Rompe la independencia y el p sale falsamente pequeño.
+- **Probar muchas cosas y reportar solo la que salió.** Se llama *p-hacking*.
+- **Concluir "no hay efecto" con 8 pacientes.** Quizá no tenías datos para verlo.
+
 ### Ejercicios
 
 **Ejercicio.** Mides Kt/V a 30 pacientes con el filtro A y, un mes después, a los mismos 30 con el filtro B. ¿Qué prueba usas y por qué?
@@ -1198,6 +2177,20 @@ Con los mismos datos, elegir mal la prueba esconde el efecto.
 **Ejercicio.** Con 50.000 pacientes por grupo, la diferencia es de 0.4 mmHg y p < 0.001. ¿Recomiendas el tratamiento?
 
 **Solución.** No por eso. Es estadísticamente significativo, pero 0.4 mmHg no tiene relevancia clínica. El valor p pequeño viene del tamaño de la muestra.
+
+**Ejercicio.** Escribe `compara(a, b)`: recibe dos grupos de personas **distintas** y devuelve un diccionario con `dif` (media de a menos media de b), `p` (Welch) y `d` (d de Cohen, con la DE combinada como raíz del promedio de las dos varianzas).
+
+**Solución.** 
+```python
+import numpy as np
+from scipy import stats
+
+def compara(a, b):
+    a, b = np.array(a), np.array(b)
+    dif = a.mean() - b.mean()
+    de = np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2)
+    return {"dif": dif, "p": stats.ttest_ind(a, b, equal_var=False).pvalue, "d": dif / de}
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia la media del tratamiento a 138. ¿Qué pasa con p?
@@ -1272,6 +2265,48 @@ print("A-B:", round(r.pvalue[0,1],3), " A-C:", round(r.pvalue[0,2],3), " B-C:", 
 print("Al menos una falsa alarma con 6 pruebas:", round(1 - 0.95**6, 2))
 ```
 
+### Más a fondo
+#### Chi-cuadrado a mano, una vez en la vida
+Sede Norte: 18 complicadas de 120. Centro: 34 de 120. Si la sede no influyera, las 52 complicaciones se repartirían igual: **26 y 26 esperadas**.
+
+Para cada casilla: (observado - esperado)² / esperado.
+- Complicadas: (18-26)²/26 + (34-26)²/26 = 2.46 + 2.46
+- Sin complicación, esperadas 94 y 94: (102-94)²/94 + (86-94)²/94 = 0.68 + 0.68
+- Suma: **6.28**. Con 1 grado de libertad, pasa el límite de 3.84, así que p < 0.05.
+
+Grados de libertad = (filas - 1) × (columnas - 1). El programa te da p = 0.019 porque en tablas de 2×2 aplica una corrección que lo hace un poco más prudente.
+
+#### Después de un chi-cuadrado, ¿qué tan fuerte es?
+El p no lo dice. Usa la **diferencia de porcentajes** (15% contra 28%), el **riesgo relativo** (28.3 / 15 = 1.9 veces) o la V de Cramér (0 = nada, 1 = total).
+
+#### ANOVA completo: prueba global, supuestos y Tukey
+```python
+import numpy as np
+from scipy import stats
+rng = np.random.default_rng(2)
+g = {"Norte": rng.normal(1.30,.12,30), "Centro": rng.normal(1.33,.12,30), "Sur": rng.normal(1.45,.12,30)}
+print("Levene (varianzas iguales):", stats.levene(*g.values()).pvalue.round(3))
+print("ANOVA:                     ", stats.f_oneway(*g.values()).pvalue)
+t = stats.tukey_hsd(*g.values()); n = list(g)
+for i in range(3):
+    for j in range(i+1, 3):
+        print(f"{n[i]:>6} vs {n[j]:<6} dif {t.statistic[i,j]:+.3f}  p = {t.pvalue[i,j]:.4f}")
+```
+Tukey ya corrige por hacer varias comparaciones: no le apliques otra corrección encima.
+
+#### Qué hace FDR
+Ordenas los p de menor a mayor y a cada uno le pones un límite distinto: `(posición / total) × 0.05`. Aceptas hasta el último que quede por debajo de su límite. Resultado: de lo que llamas significativo, esperas como máximo un 5% de falsos. **Bonferroni** es más duro (divide 0.05 entre el número de pruebas): casi sin falsos, pero pierdes muchos genes reales. En genómica se usa FDR.
+
+#### Mann-Whitney no compara medianas (exactamente)
+Compara si los valores de un grupo tienden a ser mayores que los del otro. Se interpreta como diferencia de medianas solo si las dos distribuciones tienen la misma forma.
+
+### Errores comunes
+- **Chi-cuadrado con porcentajes.** Se hace con **conteos**. Con porcentajes el resultado no vale.
+- **Contar varias veces a la misma persona** en la tabla.
+- **Decir "el grupo C es mejor" solo con el ANOVA.** Falta Tukey.
+- **Esperados menores a 5.** Usa Fisher (`stats.fisher_exact`).
+- **Hacer Tukey cuando el ANOVA no salió significativo** y buscar hasta encontrar algo.
+
 ### Ejercicios
 
 **Ejercicio.** Elige la prueba: (a) nivel de potasio en 3 dietas; (b) sexo y tipo de acceso vascular; (c) días de hospitalización, muy asimétrica, en 2 hospitales.
@@ -1285,6 +2320,19 @@ print("Al menos una falsa alarma con 6 pruebas:", round(1 - 0.95**6, 2))
 **Ejercicio.** Pruebas 10.000 genes y ninguno tiene efecto real. Con p < 0.05, ¿cuántos saldrían "significativos"?
 
 **Solución.** Unos 500 (5% de 10.000), todos falsos. Por eso DESeq2 reporta `padj`, el valor p ajustado.
+
+**Ejercicio.** Escribe `bh(p)`: recibe una lista de valores p y devuelve cuántos son significativos con FDR al 5% (Benjamini-Hochberg).
+
+**Solución.** 
+```python
+import numpy as np
+
+def bh(p, q=0.05):
+    p = np.sort(np.array(p))
+    limites = np.arange(1, len(p) + 1) / len(p) * q
+    cumplen = np.where(p <= limites)[0]
+    return int(cumplen[-1] + 1) if len(cumplen) else 0
+```
 
 ### Pasos de hoy
 - [ ] Copia la tabla de pruebas en tus notas.
@@ -1354,6 +2402,52 @@ p = chi2_contingency([[a_si, a_n-a_si],[b_si, b_n-b_si]], correction=False)[1]
 print(f"A {a_si/a_n:.1%}  B {b_si/b_n:.1%}  p = {p:.4f}")
 ```
 
+### Más a fondo
+#### Por qué mirar antes de tiempo te engaña
+Aquí **no hay ninguna diferencia** entre A y B. Se simulan 1.000 experimentos y se revisa el p cada día durante 20 días:
+
+```python
+import numpy as np
+from scipy.stats import norm
+rng = np.random.default_rng(0)
+dias, por_dia, exps = 20, 50, 1000
+a = rng.binomial(por_dia, .10, (exps, dias)).cumsum(1)
+b = rng.binomial(por_dia, .10, (exps, dias)).cumsum(1)
+n = por_dia * np.arange(1, dias + 1)
+pc = (a + b) / (2 * n)
+z = np.abs(a/n - b/n) / np.sqrt(2 * pc * (1 - pc) / n + 1e-12)
+p = 2 * norm.sf(z)
+print("Falsas victorias mirando solo al final:", (p[:, -1] < .05).mean())
+print("Falsas victorias si paras al primer p < 0.05:", (p < .05).any(axis=1).mean())
+```
+Pasas de un 5% de falsas alarmas a cerca de un 20 o 30%. Si el negocio necesita mirar en el camino, existen métodos **secuenciales** que ajustan el límite; se eligen antes de empezar.
+
+#### Hipótesis bien escrita
+*"Si mostramos el costo del copago antes de agendar, la asistencia subirá de 70% a 75%, porque menos pacientes se sorprenden en la ventanilla."* Tiene **cambio, métrica, tamaño esperado y razón**.
+
+#### Tres métricas distintas
+- **Primaria**: una sola. Decide el experimento.
+- **Secundarias**: ayudan a entender por qué.
+- **De control** (*guardrails*): lo que no puede empeorar. Aquí, quejas y tiempo en ventanilla.
+
+#### Revisión antes de creer el resultado
+1. **¿Los grupos quedaron del tamaño planeado?** Si pediste 50/50 y salió 53/47 con miles de usuarios, algo se dañó en la asignación. Se llama *sample ratio mismatch* y anula la prueba.
+2. **¿Duró semanas completas?** Lunes y domingo se comportan distinto.
+3. **¿Efecto novedad?** La gente hace clic en lo nuevo; mira si el efecto baja con los días.
+4. **¿Contaminación?** Si dos pacientes del grupo A y B se cuentan entre sí el mensaje, los grupos se mezclan. Entonces se asigna por sede o por turno.
+
+#### Reportar el resultado
+*"B subió la asistencia de 70.2% a 74.1%: +3.9 puntos (IC 95%: 1.1 a 6.7; p = 0.006). Las quejas no cambiaron. Recomiendo implementarlo."* Siempre en **puntos porcentuales** y con intervalo. "Subió 5.6%" confunde: ¿puntos o relativo?
+
+#### Significativo no es lo mismo que relevante
+Con 100.000 usuarios, una mejora de 0.1 puntos puede dar p = 0.01. Es **estadísticamente** significativa, pero quizá no paga el costo del cambio. Antes de empezar escribe cuál es la mejora mínima que haría que valga la pena, y al final compara el intervalo de confianza con ese número: si todo el intervalo queda por debajo, el resultado es significativo e **irrelevante**.
+
+### Errores comunes
+- **Parar cuando sale significativo.** Define la duración antes.
+- **Medir 15 métricas y celebrar la única que mejoró.** Con 15, una sale por azar.
+- **Asignar por fecha** (esta semana A, la próxima B). Los festivos y el clima se confunden con el efecto.
+- **Analizar por clic lo que se asignó por persona.** Infla la muestra. La unidad que se asigna es la unidad que se analiza.
+
 ### Ejercicios
 
 **Ejercicio.** Diseña una prueba A/B para bajar la inasistencia a hemodiálisis con mensajes de WhatsApp. Define: hipótesis, unidad que se asigna, métrica principal, métrica de control y duración.
@@ -1368,6 +2462,19 @@ print(f"A {a_si/a_n:.1%}  B {b_si/b_n:.1%}  p = {p:.4f}")
 **Ejercicio.** Al tercer día, B gana con p = 0.04 y tu jefe quiere parar. ¿Qué respondes?
 
 **Solución.** Que hay que llegar a la muestra planeada. Mirar varias veces y parar al primer p < 0.05 aumenta mucho las falsas alarmas, y tres días ni siquiera cubren una semana completa.
+
+**Ejercicio.** Escribe `ab(xa, na, xb, nb)`: recibe éxitos y total de cada grupo, y devuelve `(dif, bajo, alto)`: la diferencia B menos A en **puntos porcentuales** con su IC del 95%.
+
+**Solución.** 
+```python
+import math
+
+def ab(xa, na, xb, nb):
+    pa, pb = xa / na, xb / nb
+    ee = math.sqrt(pa * (1 - pa) / na + pb * (1 - pb) / nb)
+    d = pb - pa
+    return (100 * d, 100 * (d - 1.96 * ee), 100 * (d + 1.96 * ee))
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y prueba con otros porcentajes.
@@ -1432,6 +2539,48 @@ print("\nPOR TAMAÑO\n", d.pivot(index="piedra", columns="trat", values="tasa"))
 ```
 En el total gana B. En cada tamaño gana A. ¿Por qué? A se usó casi siempre en los casos difíciles.
 
+### Más a fondo
+#### Controlar la confusión con una regresión
+Datos simulados donde **el catéter no causa nada**: los pacientes más graves reciben catéter y también se infectan más.
+
+```python
+import numpy as np, pandas as pd
+import statsmodels.formula.api as smf
+rng = np.random.default_rng(4); n = 3000
+grave = rng.binomial(1, .4, n)
+cateter = rng.binomial(1, np.where(grave == 1, .7, .2))
+infeccion = rng.binomial(1, np.where(grave == 1, .30, .08))
+d = pd.DataFrame({"grave": grave, "cateter": cateter, "infeccion": infeccion})
+print("Infección por grupo:\n", d.groupby("cateter").infeccion.mean().round(3), "\n")
+solo = smf.logit("infeccion ~ cateter", d).fit(disp=0)
+ajus = smf.logit("infeccion ~ cateter + grave", d).fit(disp=0)
+print("OR del catéter, sin ajustar:       ", np.exp(solo.params["cateter"]).round(2))
+print("OR del catéter, ajustado por gravedad:", np.exp(ajus.params["cateter"]).round(2))
+```
+Sin ajustar, el catéter parece duplicar el riesgo. Al comparar pacientes de la **misma gravedad**, el efecto queda cerca de 1, es decir, ninguno. (En la vida real el catéter sí aumenta infecciones; aquí se quitó a propósito para que veas el mecanismo.)
+
+#### No ajustes por todo
+- **Confusor**: causa las dos cosas. **Sí** se ajusta.
+- **Mediador**: está en medio del camino (tratamiento, *baja la presión*, menos infartos). Si ajustas por la presión, borras el efecto que querías medir.
+- **Colisionador**: es consecuencia de las dos. Ajustar por él **crea** una relación falsa. Ejemplo clásico: estudiar solo hospitalizados.
+
+Antes de ajustar, dibuja con flechas qué causa qué. Ese dibujo se llama DAG.
+
+#### Señales de que una asociación podría ser causal
+Fuerza de la asociación, que se repita en otros estudios, que la causa ocurra **antes**, que a más dosis haya más efecto, y que exista un mecanismo biológico. Son los criterios de Bradford Hill. Ninguno prueba solo; juntos convencen.
+
+#### Otros sesgos que debes nombrar
+- **Supervivencia**: analizas solo a quienes siguieron en el programa.
+- **Memoria**: los enfermos recuerdan mejor sus exposiciones que los sanos.
+- **Tiempo inmortal**: contar como "tratado" el tiempo que el paciente tuvo que sobrevivir para llegar a tratarse.
+- **Medición**: a un grupo le toman más exámenes y por eso le encuentran más cosas.
+
+### Errores comunes
+- **"Ajustamos por todo, así que es causal".** Solo ajustas por lo que mediste.
+- **Escribir "produce", "reduce", "causa" en un estudio observacional.** Usa "se asocia con".
+- **Mirar solo el total.** Revisa por subgrupos por si hay una paradoja de Simpson.
+- **Comparar hospitales sin ajustar por gravedad.** El que recibe los casos difíciles siempre pierde.
+
 ### Ejercicios
 
 **Ejercicio.** "Las personas que toman café tienen más cáncer de pulmón". ¿Cuál es el confusor probable y cómo lo controlas?
@@ -1445,6 +2594,10 @@ En el total gana B. En cada tamaño gana A. ¿Por qué? A se usó casi siempre e
 **Ejercicio.** En datos de hemodiálisis, los pacientes con catéter tienen más infecciones que los de fístula. ¿Qué otras diferencias entre los grupos debes revisar?
 
 **Solución.** Edad, diabetes, tiempo en diálisis, urgencia de inicio y estado nutricional. Suelen usar catéter quienes empiezan de urgencia o ya agotaron sus accesos.
+
+**Ejercicio.** Estudias si un programa de ejercicio reduce hospitalizaciones. ¿Confusor, mediador o colisionador? (a) edad; (b) capacidad cardiovascular ganada con el ejercicio; (c) haber respondido la encuesta de seguimiento.
+
+**Solución.** (a) **Confusor**: los más jóvenes hacen más ejercicio y se hospitalizan menos; se ajusta. (b) **Mediador**: es la vía por la que actúa; no se ajusta. (c) **Colisionador**: responden más quienes están sanos y quienes siguen en el programa; analizar solo a quienes respondieron sesga.
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y explica la paradoja en voz alta en menos de un minuto.
@@ -1505,6 +2658,56 @@ kruskal.test(expresion ~ tejido, data = datos)
 ```
 El supuesto de normalidad se revisa en los **residuos** del modelo, no en los datos crudos.
 
+### Más a fondo
+#### El informe completo en R, ejecutable
+Este es el esqueleto que debes adaptar a tus datos. Corre aquí mismo:
+
+```r
+set.seed(123)
+d <- data.frame(
+  grupo = rep(c("control", "tratamiento"), each = 40),
+  presion = c(rnorm(40, 140, 12), rnorm(40, 132, 12)))
+
+# 1. Describir
+aggregate(presion ~ grupo, d, function(x) c(n = length(x), media = mean(x), de = sd(x)))
+
+# 2. Probar (Welch por defecto en R)
+r <- t.test(presion ~ grupo, data = d)
+r
+
+# 3. Tamaño del efecto
+de <- sqrt(mean(tapply(d$presion, d$grupo, var)))
+cat("d de Cohen:", round(diff(rev(r$estimate)) / de, 2), "\n")
+
+# 4. Ver
+boxplot(presion ~ grupo, data = d, col = c("grey85", "#0a736e"), ylab = "Presión sistólica (mmHg)")
+```
+
+#### La frase final, por partes
+*"La presión fue 8.6 mmHg menor con el tratamiento (IC 95%: 3.7 a 13.6; t de Welch, p < 0.001; d = 0.77). Es una diferencia entre mediana y grande, del tamaño que en la clínica se considera relevante."*
+Busca cada uno de esos números en la salida de arriba. Es el mismo ejercicio que harás con tus datos.
+
+#### Cómo reportar los valores p
+- Con 2 o 3 decimales: `p = 0.031`.
+- Muy pequeños: `p < 0.001`. Nunca `p = 0.000`.
+- No escribas "casi significativo". Di el valor y el intervalo.
+
+### Errores comunes
+- **Pegar la salida de R completa en el informe.** Extrae los números y escribe una frase.
+- **Reportar 7 decimales.** Dos bastan en casi todo.
+- **No fijar la semilla** y que tus cifras cambien al volver a compilar.
+
+### Ejercicios
+
+**Ejercicio.** En R, escribe la función `ee(x)` que devuelva el error estándar de la media **ignorando los NA**. Ojo: el n también debe ignorarlos.
+
+**Solución.** 
+```r
+ee <- function(x) {
+  sd(x, na.rm = TRUE) / sqrt(sum(!is.na(x)))
+}
+```
+
 ### Pasos de hoy
 - [ ] En tu repo `bioestadistica-expresion-genica`, aplica 3 pruebas que no usaste en el original.
 - [ ] Redacta cada resultado con la plantilla de 5 puntos.
@@ -1525,6 +2728,82 @@ El supuesto de normalidad se revisa en los **residuos** del modelo, no en los da
 
 - **¿Para qué sirve set.seed()?**
   Para que los pasos con azar den siempre el mismo resultado.
+
+
+## Examen de la semana 3
+
+1. En 100 pacientes la DE es 20. ¿Cuál es el error estándar de la media?
+   - a) 20
+   - b) 4
+   - c) 2
+   - d) 0.2
+
+2. Quieres reducir el error estándar a la mitad. ¿Cuántos datos necesitas?
+   - a) 10 veces más
+   - b) La mitad
+   - c) 2 veces más
+   - d) 4 veces más
+
+3. Una unidad tiene en promedio 3 caídas por mes. ¿Qué distribución usas para saber si 8 es raro?
+   - a) Normal
+   - b) t de Student
+   - c) Binomial
+   - d) Poisson
+
+4. ¿Qué significa p = 0.02?
+   - a) Hay 2% de probabilidad de que H0 sea cierta
+   - b) Si no hubiera diferencia, datos así o más extremos saldrían el 2% de las veces
+   - c) El efecto es grande
+   - d) Hay 98% de probabilidad de que el tratamiento funcione
+
+5. Mides a las mismas 30 personas antes y después. ¿Qué prueba usas?
+   - a) Chi-cuadrado
+   - b) t pareada
+   - c) t de Welch
+   - d) ANOVA
+
+6. Relación entre tipo de acceso (fístula, catéter, injerto) e infección (sí, no). ¿Qué prueba?
+   - a) t de Welch
+   - b) ANOVA
+   - c) Correlación de Pearson
+   - d) Chi-cuadrado de independencia
+
+7. ANOVA con 5 grupos, p = 0.001. ¿Qué puedes afirmar?
+   - a) Todos los grupos son distintos
+   - b) El grupo con mayor media es significativamente mejor que todos
+   - c) Ninguna diferencia es relevante
+   - d) Al menos un grupo difiere de otro
+
+8. ¿Por qué no debes parar una prueba A/B la primera vez que p < 0.05?
+   - a) Porque p siempre baja con el tiempo
+   - b) Porque el equipo de producto lo prohíbe
+   - c) Porque el poder disminuye
+   - d) Porque mirar muchas veces sube las falsas alarmas muy por encima del 5%
+
+9. Los hospitales con más médicos tienen más muertes. ¿Cuál es la explicación más probable?
+   - a) Los médicos causan muertes
+   - b) Reciben pacientes más graves: la gravedad es un confusor
+   - c) Es un sesgo de memoria
+   - d) Es un error tipo II
+
+10. ¿Por cuál variable **no** debes ajustar?
+   - a) Por un mediador, si quieres el efecto total
+   - b) Por la gravedad inicial
+   - c) Por un confusor medido
+   - d) Por la edad, si influye en las dos cosas
+
+**Respuestas**
+
+- 1c: 20 / √100 = 2.
+- 2d: El error baja con la raíz de n: √4 = 2.
+- 3d: Son conteos de eventos en un periodo, sin un número fijo de intentos.
+- 4b: El valor p se calcula **suponiendo** que H0 es cierta. No habla del tamaño del efecto.
+- 5b: Cada persona se compara consigo misma.
+- 6d: Son dos variables categóricas.
+- 7d: Para saber cuáles difieren se usa Tukey.
+- 8d: Cada mirada es otra oportunidad de equivocarse.
+- 9b: La gravedad influye en el número de médicos y en la mortalidad.
+- 10a: El mediador es parte del camino del efecto: ajustarlo lo borra.
 
 
 # Semana 4: Python y R: de nivel medio a profesional
@@ -1577,6 +2856,99 @@ print("GC:", gen.gc(), "%")
 print(gen.reversa_complementaria())
 ```
 
+### Más a fondo
+#### Tres tipos de método
+```python
+class Paciente:
+    META_KTV = 1.2                          # atributo de clase: compartido por todos
+
+    def __init__(self, nombre, peso_seco):
+        self.nombre = nombre
+        self._peso_seco = peso_seco         # el guion bajo dice: "uso interno"
+        self.sesiones = []
+
+    def agregar(self, ktv):                 # método de instancia: usa self
+        if not 0 < ktv < 4:
+            raise ValueError(f"Kt/V fuera de rango: {ktv}")
+        self.sesiones.append(ktv)
+
+    @property
+    def cumple(self):                       # se usa sin paréntesis
+        return bool(self.sesiones) and sum(self.sesiones)/len(self.sesiones) >= self.META_KTV
+
+    @staticmethod
+    def kg_a_libras(kg):                    # no necesita ningún paciente
+        return kg * 2.20462
+
+    @classmethod
+    def desde_fila(cls, fila):              # otra forma de crear el objeto
+        return cls(fila["nombre"], float(fila["peso"]))
+
+p = Paciente.desde_fila({"nombre": "Ana", "peso": "68.5"})
+for k in (1.31, 1.18, 1.27): p.agregar(k)
+print(p.nombre, "cumple la meta:", p.cumple)
+print(Paciente.kg_a_libras(10))
+```
+
+| Tipo | Primer argumento | Úsalo cuando |
+|---|---|---|
+| De instancia | `self` | necesita los datos del objeto |
+| `@classmethod` | `cls` | es otra manera de crear objetos |
+| `@staticmethod` | ninguno | es una utilidad relacionada con la clase |
+
+#### Encapsular
+La idea es que nadie cambie los datos por la puerta de atrás. En Python es un **acuerdo**, no un candado: `_peso_seco` se puede modificar desde afuera, pero el guion bajo avisa que no debes. El método `agregar` es la puerta correcta, porque valida antes de guardar.
+
+#### Herencia, en corto
+`class PacientePediatrico(Paciente):` hereda todo y solo escribes lo que cambia. Úsala poco. Regla: hereda solo si puedes decir "un X **es** un Y". Si dices "un X **tiene** un Y", guárdalo como atributo.
+
+#### dataclass: menos código para guardar datos
+```python
+from dataclasses import dataclass
+@dataclass
+class Variante:
+    cromosoma: str
+    posicion: int
+    ref: str
+    alt: str
+    def es_snv(self): return len(self.ref) == len(self.alt) == 1
+v = Variante("chr17", 43044295, "G", "A")
+print(v, v.es_snv())
+```
+Python escribe solo el `__init__`, la impresión bonita y la comparación.
+
+#### Varios módulos en un proyecto
+Si tienes `src/limpieza.py` con `def quitar_nulos(df)`, desde otro archivo de la misma carpeta escribes `from limpieza import quitar_nulos`. Evita `from limpieza import *`: no se sabe de dónde salió cada nombre.
+
+#### Atributos internos: `_nombre`
+Python no tiene atributos privados de verdad. Un guion bajo al inicio (`self._cache`) es un aviso entre programadores: *"esto es interno, no lo toques desde afuera"*. Lo que sí debe usarse desde afuera va sin guion, y ese es el **encapsulamiento**: puedes cambiar lo de adentro sin romper el código de los demás. Si un valor necesita control, usa `@property`:
+
+```python
+class Sesion:
+    def __init__(self, ktv):
+        self.ktv = ktv
+    @property
+    def ktv(self):
+        return self._ktv
+    @ktv.setter
+    def ktv(self, v):
+        if not 0 < v < 4:
+            raise ValueError(f"Kt/V imposible: {v}")
+        self._ktv = v
+
+s = Sesion(1.4); print(s.ktv)
+try:
+    s.ktv = 14
+except ValueError as e:
+    print("Rechazado:", e)
+```
+
+### Errores comunes
+- **Olvidar `self`** en la definición. El error dice *takes 0 positional arguments but 1 was given*.
+- **Lista como valor por defecto**: `def __init__(self, sesiones=[])`. Esa lista se comparte entre **todos** los objetos. Usa `None` y créala adentro.
+- **Llamar a tu archivo `pandas.py` o `random.py`.** Python importa el tuyo y todo se daña.
+- **Una clase con un solo método además de `__init__`.** Probablemente era una función.
+
 ### Ejercicios
 
 **Ejercicio.** Agrega a la clase un método `transcribir()` que devuelva el ARN (cambia T por U).
@@ -1600,6 +2972,21 @@ def transcribir(self):
 **Ejercicio.** ¿Clase o función? (a) convertir una fecha de texto a fecha; (b) un paciente con sus sesiones, su peso seco y varios cálculos; (c) calcular el IMC.
 
 **Solución.** (a) función, (b) clase, (c) función.
+
+**Ejercicio.** Crea la clase `Sesion` con `peso_pre` y `peso_post`. Debe tener un método `kg()` que devuelva los kilos retirados con 1 decimal, y lanzar `ValueError` al crearla si `peso_post` es mayor que `peso_pre`.
+
+**Solución.** 
+```python
+class Sesion:
+    def __init__(self, peso_pre, peso_post):
+        if peso_post > peso_pre:
+            raise ValueError("El peso final no puede ser mayor que el inicial")
+        self.peso_pre = peso_pre
+        self.peso_post = peso_post
+
+    def kg(self):
+        return round(self.peso_pre - self.peso_post, 1)
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y resuelve los ejercicios.
@@ -1670,6 +3057,54 @@ print("\nAncho:\n", ancho)
 print("\nLargo:\n", ancho.reset_index().melt(id_vars="pac", value_name="kg").dropna())
 ```
 
+### Más a fondo
+#### Con datos reales de la unidad
+```python
+import pandas as pd
+ses = pd.read_csv("sesiones.csv", parse_dates=["fecha"])
+maq = pd.read_csv("maquinas.csv")
+df = ses.merge(maq, left_on="maquina_id", right_on="id", how="left",
+               suffixes=("", "_maq"), validate="many_to_one", indicator=True)
+print(df["_merge"].value_counts(), "\n")          # ¿quedó alguna sin pareja?
+
+resumen = (df.assign(kg=df.peso_pre - df.peso_post, mes=df.fecha.dt.to_period("M"))
+             .groupby(["sede", "mes"], as_index=False)
+             .agg(sesiones=("id", "count"), ktv=("ktv", "mean"),
+                  complicadas=("complicacion", "count"), kg_max=("kg", "max")))
+print(resumen.round({"ktv": 2, "kg_max": 1}).head(6), "\n")
+print(resumen.pivot_table(index="mes", columns="sede", values="ktv").round(2))
+```
+Fíjate en el **encadenado**: cada línea es un paso, sin variables intermedias. Y en `agg(nombre=("columna", "función"))`, que deja los nombres limpios.
+
+#### transform: la ventana de pandas
+`groupby().agg()` aplasta. `groupby().transform()` devuelve un valor **por cada fila**, como `OVER (PARTITION BY ...)`:
+
+```python
+import pandas as pd
+ses = pd.read_csv("sesiones.csv", parse_dates=["fecha"]).sort_values(["paciente_id", "fecha"])
+g = ses.groupby("paciente_id")
+ses["prom_pac"] = g["ktv"].transform("mean").round(3)
+ses["puesto"]   = g["ktv"].rank(ascending=False, method="first")
+ses["media3"]   = g["peso_pre"].transform(lambda s: s.rolling(3).mean()).round(2)
+print(ses[["paciente_id", "fecha", "ktv", "prom_pac", "puesto", "peso_pre", "media3"]].head(6))
+```
+
+#### El índice, sin misterio
+El índice es la etiqueta de cada fila. `set_index("id")` convierte una columna en etiqueta y permite `df.loc[5]`. `reset_index()` la devuelve a columna: úsalo después de un groupby si quieres seguir trabajando normal.
+- `loc`: por etiqueta. `iloc`: por posición.
+
+Después de filtrar, el índice queda con huecos (0, 3, 7). Al juntar dos tablas con `pd.concat([a, b], axis=1)`, pandas alinea por índice: si no coinciden, salen NaN. `reset_index(drop=True)` lo arregla.
+
+#### Tipos que ahorran memoria
+Una columna de texto con pocos valores (sede, sexo) pasa a `astype("category")` y ocupa hasta 10 veces menos. Con archivos grandes, lee solo lo que usas: `pd.read_csv(f, usecols=[...])`.
+
+### Errores comunes
+- **`SettingWithCopyWarning`.** Modificaste un pedazo de otra tabla. Usa `df = df[filtro].copy()` y después modifica.
+- **`and` / `or` entre columnas.** Se usa `&` y `|`, y cada condición entre paréntesis.
+- **Merge que multiplica filas en silencio.** Pon `validate=` y compara `len()` antes y después.
+- **`groupby` descarta los NaN de la clave.** Para verlos: `groupby("eps_id", dropna=False)`.
+- **Claves de distinto tipo** (`"5"` y `5`). El merge sale vacío o da error. Mira `dtypes`.
+
 ### Ejercicios
 
 **Ejercicio.** Con el `df` del ejemplo, obtén para cada paciente el kg máximo y el número de sesiones.
@@ -1696,6 +3131,22 @@ df["nivel"] = np.where(df["kg"] > 2, "alto", "bajo")
 **Solución.** `groupby` hace el papel de PARTITION BY:
 ```python
 df["kg_prev"] = df.groupby("pac")["kg"].shift(1)
+```
+
+**Ejercicio.** Con `sesiones.csv`, crea la función `resumen(df)` que devuelva una tabla con **una fila por paciente** y las columnas `paciente_id`, `n` (sesiones), `ktv_prom` (2 decimales) y `pct_comp` (porcentaje de sesiones con complicación, 1 decimal), ordenada por `pct_comp` de mayor a menor.
+
+**Solución.** 
+```python
+import pandas as pd
+
+def resumen(df):
+    r = (df.groupby("paciente_id", as_index=False)
+           .agg(n=("id", "count"), ktv_prom=("ktv", "mean"), comp=("complicacion", "count")))
+    r["ktv_prom"] = r["ktv_prom"].round(2)
+    r["pct_comp"] = (100 * r["comp"] / r["n"]).round(1)
+    return r.drop(columns="comp").sort_values("pct_comp", ascending=False)
+
+print(resumen(pd.read_csv("sesiones.csv")).head())
 ```
 
 ### Pasos de hoy
@@ -1788,6 +3239,63 @@ for t in (test_normal, test_minusculas, test_vacia):
 ```
 En tu computador, pytest encuentra solo las funciones que empiezan por `test_`: escribes `pytest` y listo.
 
+### Más a fondo
+#### El ciclo completo del entorno
+```powershell
+python -m venv .venv                      # crear (una vez)
+.venv\Scripts\Activate.ps1                # activar (cada vez que abres la terminal)
+pip install pandas pytest                 # instalar
+pip freeze > requirements.txt             # anotar versiones
+deactivate                                # salir
+```
+Otra persona lo recrea con `pip install -r requirements.txt`. Si PowerShell dice *la ejecución de scripts está deshabilitada*, ejecuta una vez `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. La carpeta `.venv` **no** se sube a Git: se recrea.
+
+#### Leer la salida de pytest
+```texto
+tests/test_gc.py ..F                                             [100%]
+=========================== FAILURES ===========================
+______________________ test_cadena_vacia _______________________
+    def test_cadena_vacia():
+>       assert porcentaje_gc("") == 0
+E       ZeroDivisionError: division by zero
+src/gc.py:3: ZeroDivisionError
+=================== 1 failed, 2 passed in 0.04s ===================
+```
+Cada punto es una prueba que pasó; `F` una que falló. La línea con `>` es donde falló y la que empieza por `E` dice por qué. Aquí la prueba encontró un error real: la función no contempla la secuencia vacía.
+
+#### Probar varios casos sin repetir código
+```python
+import pytest
+from gc_util import porcentaje_gc
+
+@pytest.mark.parametrize("adn, esperado", [
+    ("GGCC", 100), ("ATAT", 0), ("ACGT", 50), ("", 0), ("gc", 100),
+])
+def test_gc(adn, esperado):
+    assert porcentaje_gc(adn) == esperado
+
+def test_rechaza_letras_raras():
+    with pytest.raises(ValueError):
+        porcentaje_gc("HOLA")
+```
+
+#### Qué vale la pena probar
+- Lo normal, lo vacío, lo de un solo elemento, el cero, los nulos, los duplicados y lo que debe fallar.
+- Un error que ya te pasó: escribe la prueba primero, mira que falle, y luego arréglalo. Nunca vuelve.
+- No pruebes que pandas suma bien. Prueba **tu** lógica.
+
+#### Anotaciones de tipo
+`def porcentaje_gc(adn: str) -> float:` Python **no** las obliga: si pasas un número, no se queja por eso. Sirven para que quien lee entienda, para que el editor te ayude a completar, y para que herramientas como `mypy` avisen antes de ejecutar. Una lista de números es `list[float]`; algo que puede faltar, `str | None`.
+
+#### PEP 8 más allá de los nombres
+Dos líneas en blanco entre funciones, imports arriba (primero Python, luego librerías, luego lo tuyo), espacios alrededor de `=`, líneas de menos de 100 caracteres. `ruff check .` encuentra problemas y `ruff format .` acomoda el formato solo.
+
+### Errores comunes
+- **Instalar librerías sin activar el entorno.** Quedan en el Python general. Fíjate en que la terminal muestre `(.venv)`.
+- **pytest no encuentra tus pruebas.** El archivo debe llamarse `test_algo.py` y la función `test_algo`.
+- **Comparar decimales con `==`.** `0.1 + 0.2 == 0.3` es False. Usa `pytest.approx(0.3)`.
+- **Atrapar todo con `except:`** vacío. Esconde errores reales. Atrapa el tipo exacto.
+
 ### Ejercicios
 
 **Ejercicio.** Escribe 3 pruebas para esta función. ¿Qué caso borde la rompe?
@@ -1809,6 +3317,16 @@ def imc(peso_kg, talla_m):
 **Ejercicio.** ¿Qué debe ir en el `.gitignore` de un proyecto de Python?
 
 **Solución.** `.venv/`, `__pycache__/`, `.ipynb_checkpoints/`, `.env` (credenciales) y las carpetas de datos pesados.
+
+**Ejercicio.** Escribe `limpiar_ciudad(t)`: quita espacios de los extremos, deja la primera letra de cada palabra en mayúscula, y devuelve `None` si el texto está vacío, es solo espacios o es `None`.
+
+**Solución.** 
+```python
+def limpiar_ciudad(t: str | None) -> str | None:
+    if t is None or not t.strip():
+        return None
+    return t.strip().title()
+```
 
 ### Pasos de hoy
 - [ ] Elige un proyecto tuyo, crea su entorno virtual y su requirements.txt.
@@ -1892,6 +3410,74 @@ iris |>
 ```
 Ejecútalo en RStudio, o en posit.cloud si no lo tienes instalado.
 
+### Más a fondo
+#### Funciones propias, ejecutables aquí
+```r
+rango_normal <- function(x, minimo = 1.2, maximo = 2.0) {
+  if (!is.numeric(x)) stop("x debe ser numérico")
+  ifelse(is.na(x), "sin dato",
+         ifelse(x < minimo, "bajo", ifelse(x > maximo, "alto", "normal")))
+}
+rango_normal(c(1.1, 1.35, NA, 2.4))
+rango_normal(c(1.1, 1.35), minimo = 1.0)   # cambio un valor por defecto
+```
+
+#### De un for a map
+Las dos hacen lo mismo. La segunda no necesita crear la lista vacía ni llevar un contador:
+
+```r
+library(purrr)
+muestras <- list(a = c(5, 7, 9), b = c(1, NA, 3), c = c(10, 10, 40))
+
+medias <- numeric(length(muestras))           # con for
+for (i in seq_along(muestras)) medias[i] <- mean(muestras[[i]], na.rm = TRUE)
+print(medias)
+
+map_dbl(muestras, \(x) mean(x, na.rm = TRUE)) # con map
+map_chr(muestras, \(x) if (anyNA(x)) "tiene NA" else "completa")
+map2_dbl(muestras, c(1, 2, 3), \(x, peso) sum(x, na.rm = TRUE) * peso)
+```
+`\(x)` es la forma corta de `function(x)`. `map2` recorre dos listas a la vez, y `pmap` las que quieras.
+
+#### group_modify: una tabla por grupo
+Cuando la función de cada grupo devuelve **una tabla** y no un número:
+
+```r
+library(dplyr)
+iris |>
+  group_by(Species) |>
+  group_modify(\(d, clave) {
+    m <- lm(Petal.Length ~ Sepal.Length, data = d)
+    tibble(pendiente = coef(m)[2], r2 = summary(m)$r.squared)
+  })
+
+iris |>
+  mutate(across(where(is.numeric), \(x) round((x - mean(x)) / sd(x), 2)),
+         tamano = case_when(Petal.Length > 1 ~ "grande", Petal.Length < -1 ~ "pequeño",
+                            .default = "medio")) |>
+  count(Species, tamano)
+```
+
+#### Encontrar el elemento que falla dentro de un map
+Un `map` sobre 200 archivos se detiene en el primero malo. `possibly` pone un valor cuando falla y sigue; `safely` guarda el resultado **y** el error de cada uno:
+
+```r
+library(purrr)
+entradas <- list(ok = "10", malo = "doce", bien = "7")
+f <- \(x) { n <- suppressWarnings(as.numeric(x)); if (is.na(n)) stop("no es número: ", x); n }
+map_dbl(entradas, possibly(f, otherwise = NA))
+r <- map(entradas, safely(f))
+keep(r, \(z) !is.null(z$error)) |> names()      # ¿cuál falló?
+```
+Para mirar por dentro, pon `browser()` en tu función: R se detiene ahí y puedes revisar las variables. Después de un error, `traceback()` muestra el camino.
+
+### Errores comunes
+- **`map_dbl` cuando la función devuelve texto o NULL.** Error: *Result must be length 1*. Prueba antes con un solo elemento: `f(lista[[1]])`.
+- **`lista[1]` en vez de `lista[[1]]`.** Uno devuelve una lista de un elemento; dos corchetes, el contenido.
+- **`mean(columna)` con el nombre como argumento.** Dentro de dplyr, usa `{{ columna }}`.
+- **`map_df` y `map_dfr`** aparecen en tutoriales viejos. Siguen funcionando, pero hoy se usa `map() |> list_rbind()`.
+- **`T` y `F` en vez de `TRUE` y `FALSE`.** `T` se puede sobrescribir.
+
 ### Ejercicios
 
 **Ejercicio.** Escribe una función `estandarizar(x)` que reste la media y divida por la DE, ignorando los NA. Aplícala a todas las columnas numéricas de `iris`.
@@ -1909,6 +3495,19 @@ iris |> mutate(across(where(is.numeric), estandarizar))
 list.files("datos", pattern = "\\.csv$", full.names = TRUE) |>
   map(read_csv) |>
   list_rbind()
+```
+
+**Ejercicio.** Escribe la función `cv(x)` (coeficiente de variación: DE entre media, por 100, ignorando los NA). Luego guarda en `res` el resultado de aplicarla con `map_dbl` a las 4 columnas numéricas de `iris`.
+
+**Solución.** 
+```r
+library(purrr)
+
+cv <- function(x) {
+  sd(x, na.rm = TRUE) / mean(x, na.rm = TRUE) * 100
+}
+
+res <- map_dbl(iris[1:4], cv)
 ```
 
 ### Pasos de hoy
@@ -1988,6 +3587,52 @@ git diff main..mi-rama            # qué cambia mi rama
 git blame archivo.py              # quién cambió cada línea
 ```
 
+### Más a fondo
+#### Las tres zonas de Git
+```texto
+carpeta de trabajo  --git add-->  preparación  --git commit-->  historial  --git push-->  GitHub
+```
+`git status` te dice en qué zona está cada cambio. Cuando no sepas qué hacer, empieza por ahí: además te sugiere el comando.
+
+- `git diff`: lo que cambié y **no** he preparado.
+- `git diff --staged`: lo que va a entrar en el próximo commit. Míralo siempre antes de confirmar.
+- `git diff main..mi-rama`: diferencias entre ramas.
+
+#### Investigar como detective
+| Pregunta | Comando |
+|---|---|
+| ¿Quién cambió esta línea y cuándo? | `git blame archivo.py` |
+| ¿Cuándo apareció este texto? | `git log -S "texto"` |
+| ¿Qué cambió en ese commit? | `git show <id>` |
+| ¿Cómo era el archivo antes? | `git show <id>:archivo.py` |
+| Ayer funcionaba y hoy no | `git bisect` |
+
+#### Ramas, de la creación al borrado
+```bash
+git switch main && git pull          # parto de lo último
+git switch -c arregla-nulos          # creo y me cambio
+# ...trabajo, git add, git commit...
+git push -u origin arregla-nulos     # subo y abro el Pull Request
+git switch main && git pull          # después de unirlo
+git branch -d arregla-nulos          # borro la local (-d no deja si falta unir)
+```
+`git checkout` hace lo mismo que `switch` y `restore` juntos. Lo verás en tutoriales viejos.
+
+#### Qué se revisa en un Pull Request
+¿Hace lo que dice el título? ¿Se entiende sin explicación? ¿Hay pruebas? ¿Se coló una clave o un archivo de datos? Un buen PR es **pequeño**: 200 líneas se revisan bien; 2.000 se aprueban sin leer.
+
+#### La red de seguridad
+`git reflog` guarda todos los movimientos de los últimos 90 días, incluso lo que "borraste" con un `reset --hard`. Buscas el id anterior y `git switch -c rescate <id>`. Solo no rescata lo que nunca confirmaste con commit.
+
+`git stash` guarda cambios a medias para cambiarte de rama, y `git stash pop` los trae de vuelta.
+
+### Errores comunes
+- **"Agrego un `.gitignore` y listo".** No afecta archivos que **ya** estaban en Git. Primero `git rm --cached archivo`.
+- **Borrar la clave en un commit nuevo.** Sigue en el historial. Lo primero es **anularla** en el servicio.
+- **`git push --force` en una rama compartida.** Borras el trabajo de otros. Si es indispensable en tu rama, `--force-with-lease`.
+- **Mensajes como "cambios" o "arreglo".** Escribe qué hace: "corrige promedio cuando hay nulos".
+- **Quedar en *detached HEAD*.** Miraste un commit viejo. Vuelve con `git switch main`.
+
 ### Ejercicios
 
 **Ejercicio.** Subiste por error una clave de API en un commit y ya hiciste push. ¿Qué haces **primero**?
@@ -1997,6 +3642,10 @@ git blame archivo.py              # quién cambió cada línea
 **Ejercicio.** ¿`revert` o `reset`? El commit malo ya está en `main` y tu compañero ya lo descargó.
 
 **Solución.** `git revert`. Crea un commit nuevo que anula el anterior y no cambia la historia que tu compañero ya tiene.
+
+**Ejercicio.** Hiciste 3 commits en `main` y debían ir en una rama. Todavía no has hecho push. ¿Cómo lo arreglas?
+
+**Solución.** `git branch mi-rama` crea la rama con los 3 commits. Luego, todavía en `main`, `git reset --hard origin/main` la devuelve a como está en GitHub. Al final `git switch mi-rama`: ahí están tus commits. Antes, revisa con `git status` que no tengas cambios sin confirmar, porque `--hard` los borra.
 
 ### Pasos de hoy
 - [ ] En un repo de prueba: crea una rama, cambia algo, súbela y ábrete un Pull Request a ti mismo.
@@ -2081,6 +3730,62 @@ done
 ```
 Se ejecuta con `chmod +x ordenar.sh` y luego `./ordenar.sh prueba`.
 
+### Más a fondo
+#### Rutas, la base de todo
+- **Absoluta**: empieza por `/`. `/home/samuel/proyecto/datos.csv` funciona desde cualquier parte.
+- **Relativa**: parte de donde estás. `datos.csv`, `../otro/`.
+- `.` es aquí, `..` la carpeta de arriba, `~` tu carpeta personal, `cd -` la anterior.
+
+Con **Tab** se completa el nombre solo. Úsalo siempre: evita errores de escritura.
+
+#### Archivos y carpetas
+```bash
+mkdir -p proyecto/{datos,src,resultados}   # crea las tres de una vez
+cp datos.csv copia.csv                     # copiar archivo
+cp -r src/ respaldo/                       # copiar carpeta
+mv viejo.txt nuevo.txt                     # renombrar (también mueve)
+rm -i archivo.txt                          # pregunta antes de borrar
+cat notas.txt                              # mostrar completo (solo si es corto)
+less grande.vcf                            # ver por páginas; q para salir, / para buscar
+tail -f registro.log                       # seguir un archivo mientras crece
+```
+
+#### Permisos en 1 minuto
+`ls -l` muestra algo como `-rwxr-x---`. Son tres grupos de tres letras: **dueño, grupo, otros**. `r` leer (4), `w` escribir (2), `x` ejecutar (1). Se suman: `chmod 750` es 7 (4+2+1) para el dueño, 5 (4+1) para el grupo, 0 para los demás. `chmod +x script.sh` solo agrega ejecutar.
+
+#### Tu primer script, completo
+```bash
+#!/usr/bin/env bash
+set -euo pipefail                 # se detiene ante cualquier error
+carpeta="${1:?Uso: ./contar.sh carpeta}"
+for f in "$carpeta"/*.fastq.gz; do
+  n=$(( $(zcat "$f" | wc -l) / 4 ))
+  echo -e "$(basename "$f")\t$n"
+done > conteos.tsv
+echo "Listo: conteos.tsv"
+```
+Se guarda como `contar.sh`, luego `chmod +x contar.sh` y `./contar.sh datos`. Tres detalles que separan un script serio de uno frágil:
+- `set -euo pipefail`: sin eso, si un paso falla, el script sigue con datos dañados.
+- Comillas en `"$f"`: sin ellas, un nombre con espacios se parte en dos.
+- `$1` es el primer argumento.
+
+#### awk y sed, lo mínimo útil
+```bash
+awk -F'\t' '$3 > 30 {print $1, $3}' tabla.tsv      # filas donde la columna 3 pasa de 30
+awk -F'\t' '{s += $2} END {print s/NR}' tabla.tsv  # promedio de la columna 2
+sed 's/chr//' variantes.bed > sin_chr.bed          # quitar un prefijo
+```
+
+#### Trabajos largos
+`nohup ./pipeline.sh > salida.log 2>&1 &` sigue corriendo aunque cierres la terminal. `2>&1` manda también los errores al registro. `top` o `htop` muestran qué consume memoria, y `df -h` cuánto disco queda.
+
+### Errores comunes
+- **Permission denied al ejecutar.** Falta `chmod +x`, o el `./` delante.
+- **`\r: command not found`.** El script se guardó con saltos de línea de Windows. `sed -i 's/\r$//' script.sh`.
+- **Espacios alrededor de `=`.** `n = 5` falla; en bash se escribe `n=5`.
+- **Leer y escribir el mismo archivo**: `sort datos.txt > datos.txt` lo deja vacío.
+- **Trabajar en `/mnt/c/`.** Va muy lento. Copia a tu carpeta de Linux.
+
 ### Ejercicios
 
 **Ejercicio.** Escribe un comando que cuente cuántas líneas de `log.txt` contienen "ERROR", sin importar mayúsculas.
@@ -2094,6 +3799,14 @@ Se ejecuta con `chmod +x ordenar.sh` y luego `./ordenar.sh prueba`.
 **Ejercicio.** ¿Por qué en `sort | uniq -c` va primero `sort`?
 
 **Solución.** `uniq` solo junta líneas repetidas que están seguidas. Sin ordenar antes, el conteo sale mal.
+
+**Ejercicio.** ¿Qué permisos da `chmod 640 informe.csv` y por qué es buena opción para datos de pacientes?
+
+**Solución.** Dueño lee y escribe (4+2), el grupo solo lee (4), los demás nada (0). Es buena opción porque el equipo consulta sin poder dañar el archivo, y nadie más lo ve.
+
+**Ejercicio.** Escribe un comando que muestre los 5 valores más repetidos de la columna 3 de `tabla.tsv` (separada por tabuladores).
+
+**Solución.** `cut -f3 tabla.tsv | sort | uniq -c | sort -rn | head -5`. El segundo `sort -rn` ordena por el conteo, de mayor a menor.
 
 ### Pasos de hoy
 - [ ] Instala WSL2 con Ubuntu. Es indispensable para Docker y Nextflow más adelante.
@@ -2121,6 +3834,82 @@ Se ejecuta con `chmod +x ordenar.sh` y luego `./ordenar.sh prueba`.
 
 - **¿Qué hace set -euo pipefail en un script?**
   Lo detiene ante errores o variables sin definir, en vez de seguir con datos malos.
+
+
+## Examen de la semana 4
+
+1. ¿Para qué sirve `self`?
+   - a) Marca el método como privado
+   - b) Es el objeto concreto sobre el que se llama el método
+   - c) Es una palabra reservada de Python obligatoria
+   - d) Crea una copia del objeto
+
+2. `def __init__(self, notas=[])` es peligroso porque...
+   - a) las listas no se pueden usar en clases
+   - b) Python da error al crear el objeto
+   - c) la lista queda vacía para siempre
+   - d) todos los objetos comparten la misma lista
+
+3. ¿Qué usas en pandas para agregar a cada fila el promedio de su grupo?
+   - a) `groupby().agg("mean")`
+   - b) `melt`
+   - c) `pivot_table`
+   - d) `groupby().transform("mean")`
+
+4. Después de un merge pasas de 1.000 a 1.350 filas. ¿Causa más probable?
+   - a) Hay nulos en la clave
+   - b) Los tipos de dato no coinciden
+   - c) El merge fue `inner`
+   - d) La clave se repite en la tabla de la derecha
+
+5. ¿Qué **no** debe subirse a Git?
+   - a) `requirements.txt`
+   - b) `README.md`
+   - c) La carpeta `tests`
+   - d) La carpeta `.venv`
+
+6. ¿Cómo se comparan dos decimales en una prueba?
+   - a) Con `==`
+   - b) Convirtiéndolos a texto
+   - c) Con `pytest.approx`
+   - d) Con `is`
+
+7. ¿Qué devuelve `map_dbl(lista, mean)`?
+   - a) Una tabla
+   - b) Un solo número
+   - c) Una lista
+   - d) Un vector de números, uno por elemento
+
+8. Un `map` sobre 300 archivos falla en uno y no sabes cuál. ¿Qué usas?
+   - a) `case_when`
+   - b) `across`
+   - c) `safely` o `possibly`
+   - d) `group_modify`
+
+9. El commit malo ya está publicado en `main`. ¿Qué usas?
+   - a) `git reset --hard` y push forzado
+   - b) `git stash`
+   - c) `git rebase`
+   - d) `git revert`
+
+10. ¿Qué hace `set -euo pipefail` al inicio de un script?
+   - a) Lo ejecuta más rápido
+   - b) Lo detiene si algo falla o si usas una variable que no existe
+   - c) Guarda un registro de la salida
+   - d) Le da permisos de administrador
+
+**Respuestas**
+
+- 1b: Python lo pasa solo. Podría llamarse de otra forma, pero nadie lo hace.
+- 2d: El valor por defecto se crea una sola vez. Usa `None` y crea la lista dentro.
+- 3d: `agg` deja una fila por grupo; `transform` conserva todas.
+- 4d: `validate="many_to_one"` te lo habría avisado.
+- 5d: El entorno se recrea con `requirements.txt`.
+- 6c: Los decimales tienen error de redondeo: `0.1 + 0.2` no es exactamente `0.3`.
+- 7d: El sufijo dice el tipo: `dbl` números, `chr` texto.
+- 8c: Guardan el error de cada elemento y dejan seguir con los demás.
+- 9d: `revert` crea un commit que lo anula, sin cambiarle la historia a nadie.
+- 10b: Sin eso, el script sigue con datos incompletos y no te enteras.
 
 
 # Semana 5: Power BI: fundamentos
@@ -2162,6 +3951,45 @@ in
 ```
 `"en-US"` le dice que el punto es el separador decimal. En un Windows en español, sin eso, `1.35` puede leerse como 135.
 
+### Más a fondo
+#### Las vistas de Power BI Desktop
+A la izquierda están los iconos: **Informe** (donde diseñas), **Tabla** (ves las filas ya cargadas), **Modelo** (relaciones) y **Consulta DAX** (para probar fórmulas). Power Query se abre aparte, con *Inicio, Transformar datos*. Instálalo gratis desde Microsoft Store: así se actualiza solo. Solo existe para Windows.
+
+#### Conectores: qué cambia en cada uno
+| Origen | Detalle que importa |
+|---|---|
+| CSV | revisa la codificación: si ves "MonterÃ­a", elige *65001 Unicode (UTF-8)* |
+| Excel | conéctate a una **tabla** con nombre, no a la hoja: la hoja trae filas vacías y títulos |
+| SQL Server, PostgreSQL | puedes elegir tablas o pegar tu consulta |
+| Web | lee tablas de una página o el resultado de una API |
+| Carpeta | junta todos los archivos iguales |
+
+#### Columna condicional y columna personalizada
+La **condicional** se arma con menús: si `ktv` es menor que 1.2, "bajo"; si no, "cumple". La **personalizada** se escribe en M y permite cuentas:
+
+```m
+= Table.AddColumn(Previo, "kg", each [peso_pre] - [peso_post], type number)
+```
+Una trampa conocida: en la condicional, los nulos dan error al comparar. Pon la primera regla como *es igual a null*, "sin dato".
+
+#### Errores y nulos no son lo mismo
+- **null**: no hay dato.
+- **Error**: Power Query no pudo convertir ("N/A" a número).
+
+Cambia los errores por null con *Reemplazar errores*, pero antes **cuéntalos**: *Vista, Calidad de columnas* muestra el porcentaje de válidos, errores y vacíos. Por defecto revisa solo las primeras 1.000 filas; abajo a la izquierda se cambia a todo el conjunto.
+
+#### Combinar: los seis tipos de unión
+Son los de SQL más dos muy útiles: **anti izquierda** (los de la primera que no tienen pareja) y **anti derecha**. Una anti izquierda es la forma rápida de encontrar códigos que no existen en el catálogo.
+
+#### Que la consulta sea rápida: plegado
+Cuando la fuente es una base de datos, Power Query intenta traducir tus pasos a **una sola consulta SQL** que ejecuta el servidor. Se llama *query folding* (plegado). Clic derecho en un paso, *Ver consulta nativa*: si está activo, se pliega. Pon primero los pasos que se pliegan (filtrar, quitar columnas) y al final los que no.
+
+### Errores comunes
+- **"No se encontró la columna..."** al actualizar. Alguien cambió un encabezado en el archivo. Por eso conviene quitar columnas eligiendo **las que conservas**.
+- **Fechas que se leen como mes/día.** *Cambiar tipo, Usando la configuración regional*, Español (Colombia).
+- **Decimales mil veces más grandes.** El archivo usa punto y tu equipo espera coma. Mismo arreglo.
+- **Hacer la limpieza en Excel antes de cargar.** El mes siguiente tienes que repetirla a mano.
+
 ### Ejercicios
 
 **Ejercicio.** Tienes 12 archivos de Excel, uno por mes, con las mismas columnas. ¿Anexar o combinar?
@@ -2175,6 +4003,14 @@ in
 **Ejercicio.** ¿Por qué conviene renombrar los pasos aplicados?
 
 **Solución.** Porque "Filas filtradas3" no dice nada en tres meses. "Quita sesiones sin Kt/V" sí.
+
+**Ejercicio.** Quieres la lista de sesiones cuyo `paciente_id` no existe en la tabla de pacientes. ¿Qué operación de Power Query usas?
+
+**Solución.** *Combinar consultas* con el tipo **anti izquierda**: sesiones a la izquierda, pacientes a la derecha. Devuelve solo las sesiones sin pareja.
+
+**Ejercicio.** Una consulta a SQL Server tardaba 10 segundos. Agregaste una columna personalizada como segundo paso y ahora tarda 4 minutos. ¿Qué pasó?
+
+**Solución.** Ese paso rompió el plegado: desde ahí Power Query descarga todas las filas y hace el trabajo en tu equipo. Mueve la columna al final, después de filtrar, o calcúlala en la consulta SQL.
 
 ### Pasos de hoy
 - [ ] Instala Power BI Desktop desde Microsoft Store (gratis; solo existe para Windows).
@@ -2236,6 +4072,48 @@ ADDCOLUMNS(
 ```
 Después: selecciona la columna *Mes* y ordénala por *Mes Nro* (*Ordenar por columna*). Si no, los meses salen en orden alfabético: abr, ago, dic...
 
+### Más a fondo
+#### Diseñar la estrella de la unidad renal
+```texto
+             Calendario (Date)
+                  |1
+                  |*
+Pacientes 1 --- * SESIONES * --- 1 Maquinas
+                  |*
+                  |1
+              Personal
+```
+Y la EPS, ¿dónde va? Tiene dos caminos:
+- **Copo de nieve**: EPS conectada a Pacientes. Una relación más.
+- **Estrella pura**: traes `eps` y `regimen` a la tabla Pacientes con un *Combinar* en Power Query.
+
+En BI se prefiere la segunda. Repetir "Contributivo" en 18 filas no cuesta nada y el usuario encuentra todo en una sola tabla. Eso es **desnormalizar**. En una base de datos operativa se hace lo contrario, para no tener que corregir el mismo dato en mil lugares.
+
+#### Grano: la decisión más importante
+El **grano** dice qué es una fila de la tabla de hechos. "Una fila es una sesión de un paciente". Escríbelo. Si después mezclas filas que son sesiones con filas que son totales del mes, todos los números salen mal.
+
+#### Cardinalidad y dirección, en la ventana de relación
+- **Uno a varios**: la clave de la dimensión debe ser única. Si Power BI crea *varios a varios* solo, hay repetidos en tu dimensión. Arréglalos, no lo aceptes.
+- **Dirección única**: el filtro va de la dimensión a los hechos.
+- **Ambas**: solo en casos contados, como una tabla puente. Hace más lento el modelo y puede dar caminos ambiguos.
+
+#### Dos fechas en la misma tabla
+Si `sesiones` tuviera `fecha_cita` y `fecha_atencion`, las dos se relacionan con Calendario, pero solo una puede estar **activa** (línea continua). La otra queda punteada y la usas en una medida:
+
+```dax
+Citas por fecha de solicitud =
+CALCULATE([Citas], USERELATIONSHIP(citas[fecha_solicitud], Calendario[Date]))
+```
+
+#### Claves sustitutas
+En los almacenes de datos, cada dimensión tiene un número propio (1, 2, 3...) que no significa nada. Si la clínica cambia el código de una sede, tu histórico no se rompe.
+
+### Errores comunes
+- **Relacionar dos tablas de hechos entre sí.** Cada una se conecta con las dimensiones que comparten.
+- **Una sola tabla gigante con todo.** Funciona en pequeño y después no puedes calcular bien porcentajes ni fechas.
+- **Fecha con hora en los hechos y sin hora en el calendario.** No coinciden y todo sale en blanco. Deja la fecha sin hora.
+- **Dejar la jerarquía de fechas automática.** Crea una tabla oculta por cada columna de fecha. Desactívala en *Opciones, Carga de datos* y usa tu calendario.
+
 ### Ejercicios
 
 **Ejercicio.** Clasifica en hechos o dimensión: ventas, productos, vendedores, devoluciones, sedes, citas.
@@ -2249,6 +4127,10 @@ Después: selecciona la columna *Mes* y ordénala por *Mes Nro* (*Ordenar por co
 **Ejercicio.** En papel, dibuja la estrella de la unidad renal: hechos y 4 dimensiones con sus claves.
 
 **Solución.** Centro: **sesiones** (paciente_id, maquina_id, personal_id, fecha, y medidas como ktv y costo). Alrededor: **pacientes**, **maquinas**, **personal**, **calendario**. La tabla `eps` cuelga de pacientes: puedes combinarla dentro de pacientes en Power Query para conservar la estrella.
+
+**Ejercicio.** Tienes `Ventas` (una fila por producto vendido) y `Metas` (una fila por sede y mes). ¿Cómo comparas ventas contra metas?
+
+**Solución.** Las dos son tablas de hechos con **distinto grano**. No se relacionan entre sí. Las dos se conectan con Sede y con Calendario, y comparas las medidas `[Ventas]` y `[Meta]` a nivel de mes y sede. A nivel de día, la meta no existe.
 
 ### Pasos de hoy
 - [ ] Carga también `maquinas.csv`, `personal.csv` y `eps.csv` (pestaña *Practicar*).
@@ -2312,6 +4194,55 @@ Fíjate en que unas medidas usan otras. Así, si cambias la definición de "Sesi
 
 Según la configuración regional de tu equipo, Power BI puede pedirte `;` en vez de `,` entre argumentos.
 
+### Más a fondo
+#### Contexto de fila y contexto de filtro
+Es lo que más confunde y lo que más preguntan.
+
+- **Contexto de fila**: "estoy parado en esta fila". Existe en columnas calculadas y dentro de las funciones que terminan en X (`SUMX`, `AVERAGEX`, `FILTER`). Por eso ahí puedes escribir `sesiones[peso_pre] - sesiones[peso_post]`.
+- **Contexto de filtro**: "estas son las filas visibles". Lo crean los segmentadores, los ejes y la página.
+
+Una medida **no** tiene contexto de fila. Si escribes `Kg = sesiones[peso_pre] - sesiones[peso_post]` como medida, da error: ¿de cuál de las 244 filas? Por eso necesitas `SUMX`, que recorre una por una.
+
+#### Un ejemplo con números
+| sesión | kg | costo por kg | total |
+|---|---|---|---|
+| 1 | 2 | 100 | 200 |
+| 2 | 3 | 200 | 600 |
+
+- `SUMX(t, t[kg] * t[costo])` = 200 + 600 = **800**. Correcto.
+- `SUM(t[kg]) * SUM(t[costo])` = 5 × 300 = **1500**. Mal: multiplicó totales.
+
+#### Todas las funciones de conteo
+| Función | Cuenta |
+|---|---|
+| `COUNTROWS(tabla)` | filas |
+| `COUNT(col)` | valores no vacíos (números, fechas y texto) |
+| `COUNTBLANK(col)` | vacíos |
+| `DISTINCTCOUNT(col)` | distintos (el vacío cuenta como uno) |
+
+Ese último detalle te descuadra: usa `DISTINCTCOUNTNOBLANK` si no quieres contar el vacío.
+
+#### SWITCH en vez de IF anidados
+```dax
+Semaforo KtV =
+SWITCH( TRUE(),
+    ISBLANK([KtV Promedio]), "Sin dato",
+    [KtV Promedio] < 1.2,    "Bajo",
+    [KtV Promedio] < 1.4,    "Cumple",
+    "Óptimo"
+)
+```
+Se evalúa en orden y se queda con la primera condición verdadera.
+
+#### Formato
+Selecciona la medida y, en *Herramientas de medición*, elige porcentaje, moneda o decimales. **No** uses `FORMAT()` para eso: convierte el número en texto, y deja de poder ordenarse o graficarse. Resérvalo para títulos.
+
+### Errores comunes
+- **Columna calculada para un porcentaje.** Al promediar filas, da mal. Usa medida.
+- **`a / b` directo.** Muestra *Infinity* cuando b es 0. Usa `DIVIDE`.
+- **Escribir `SUM([Medida])`.** SUM recibe una columna, no una medida.
+- **Nombrar igual una medida y una columna.** Escribe siempre `tabla[columna]` y `[Medida]`, sin tabla. Así se distinguen de un vistazo.
+
 ### Ejercicios
 
 **Ejercicio.** Crea la medida "Costo Promedio por Sesión" sin riesgo de dividir por cero.
@@ -2328,6 +4259,14 @@ Costo Promedio = DIVIDE(SUM(sesiones[costo]), [Sesiones])
 **Ejercicio.** Alguien crea la columna calculada `Pct = complicadas / total` y luego la promedia. ¿Por qué da mal?
 
 **Solución.** Promediar porcentajes da el mismo peso a una sede con 10 sesiones que a una con 1.000. Hay que sumar arriba, sumar abajo y dividir al final: eso lo hace una medida.
+
+**Ejercicio.** Una tabla de compras tiene `cantidad` y `precio`. Escribe la medida del gasto total y explica por qué `SUM(cantidad) * SUM(precio)` está mal.
+
+**Solución.** `Gasto = SUMX(compras, compras[cantidad] * compras[precio])`. La otra versión suma todas las cantidades, suma todos los precios y multiplica esos totales, lo que mezcla el precio de un producto con la cantidad de otro.
+
+**Ejercicio.** El total de una matriz por sede muestra 95 pacientes, pero Norte tiene 60 y Centro 50. ¿Está mal?
+
+**Solución.** No. Es un `DISTINCTCOUNT`: 15 pacientes fueron a las dos sedes. En el total cada uno cuenta una sola vez. El total no es la suma de las filas, es la medida calculada **sin** el filtro de sede.
 
 ### Pasos de hoy
 - [ ] Crea las 7 medidas del ejemplo en tu modelo.
@@ -2389,6 +4328,51 @@ CALCULATE([Sesiones], sesiones[ktv] < 1.2, NOT ISBLANK(sesiones[ktv]))
 ```
 En una matriz por sede: `[Sesiones]` da 124 y 120, y `[Sesiones Totales]` da 244 en las dos filas. Por eso el porcentaje funciona.
 
+### Más a fondo
+#### CALCULATE en cámara lenta
+En la fila "Norte" de una matriz, `CALCULATE([Sesiones], maquinas[modelo] = "HD-200")`:
+1. Toma el contexto actual: sede = Norte.
+2. Agrega el nuevo: modelo = HD-200. Es otra columna, así que se **suman**.
+3. Calcula `[Sesiones]` con los dos.
+
+Con `CALCULATE([Sesiones], maquinas[sede] = "Centro")` en la fila Norte, el filtro es sobre la **misma** columna: lo reemplaza. Muestra Centro en todas las filas.
+
+Si quieres que se **crucen** en vez de reemplazarse, usa `KEEPFILTERS(maquinas[sede] = "Centro")`: en la fila Norte da vacío.
+
+#### ¿Cuándo hace falta FILTER?
+`columna = valor` basta para casi todo. Necesitas `FILTER` cuando la condición usa una **medida** o compara dos columnas:
+
+```dax
+Pacientes con KtV bajo =
+COUNTROWS( FILTER( VALUES(pacientes[id]), [KtV Promedio] < 1.2 ) )
+```
+Se lee: de la lista de pacientes visibles, quédate con los que tienen promedio menor a 1.2 y cuéntalos. Recorre `VALUES(...)` y no la tabla completa: es mucho más rápido.
+
+#### La familia que quita filtros
+| Función | Quita |
+|---|---|
+| `REMOVEFILTERS(tabla)` o `ALL(tabla)` | todos los filtros de la tabla |
+| `REMOVEFILTERS(tabla[col])` | solo los de esa columna |
+| `ALLEXCEPT(tabla, tabla[col])` | todos menos esa |
+| `ALLSELECTED(tabla)` | los del visual, pero respeta los segmentadores |
+
+#### Transición de contexto
+Cuando usas una **medida** dentro de un iterador, DAX convierte la fila actual en filtro, sin que lo escribas. Por eso `AVERAGEX(VALUES(pacientes[id]), [Costo])` da el costo promedio **por paciente**: para cada paciente filtra sus sesiones, calcula y promedia. Es una de las preguntas difíciles del PL-300.
+
+#### Porcentaje dentro del grupo
+```dax
+% dentro de la sede =
+DIVIDE( [Sesiones],
+        CALCULATE([Sesiones], REMOVEFILTERS(maquinas[modelo])) )
+```
+Quito solo el modelo y conservo la sede, así cada sede suma 100%.
+
+### Errores comunes
+- **`FILTER(sesiones, ...)` sobre la tabla completa** cuando bastaba una condición simple. Lento y con resultados raros.
+- **Dos condiciones de columnas distintas unidas con `||`.** Antes daba error; hoy funciona entre columnas de la misma tabla. Entre tablas distintas necesitas FILTER.
+- **Porcentajes que suman más de 100%.** Usaste `ALLSELECTED` donde era `REMOVEFILTERS`, o al revés. Decide cuál es tu 100%.
+- **`CALCULATE([Sesiones])` sin filtros en una medida.** No cambia nada.
+
 ### Ejercicios
 
 **Ejercicio.** Estás en la fila "Centro" de una matriz. ¿Qué muestra `[Sesiones Norte]`?
@@ -2405,6 +4389,14 @@ En una matriz por sede: `[Sesiones]` da 124 y 120, y `[Sesiones Totales]` da 244
 **Ejercicio.** El usuario filtra solo 2 de 5 sedes y quiere que sus porcentajes sumen 100%. ¿REMOVEFILTERS o ALLSELECTED?
 
 **Solución.** `ALLSELECTED`, porque respeta la selección hecha en el segmentador.
+
+**Ejercicio.** Escribe la medida "Costo promedio por paciente" con `AVERAGEX`.
+
+**Solución.** `Costo por Paciente = AVERAGEX( VALUES(sesiones[paciente_id]), [Costo] )`, donde `[Costo] = SUM(sesiones[costo])`. También sirve `DIVIDE([Costo], [Pacientes])`, que da lo mismo y es más fácil de leer.
+
+**Ejercicio.** Tienes sede y modelo en las filas de una matriz. Quieres que cada **modelo** muestre su porcentaje sobre el total general, sin importar la sede. ¿Qué pones en el denominador?
+
+**Solución.** `CALCULATE([Sesiones], REMOVEFILTERS(maquinas))`: quita los filtros de sede y de modelo a la vez, porque los dos están en la tabla maquinas.
 
 ### Pasos de hoy
 - [ ] Crea las 4 medidas y míralas en una matriz por sede.
@@ -2464,6 +4456,42 @@ Titulo KtV =
 IF([KtV Promedio] >= 1.2, " (cumple la meta de 1.2)", " (por debajo de la meta de 1.2)")
 ```
 
+### Más a fondo
+#### Cuatro familias de preguntas
+- **Comparación**: barras. Horizontales si los nombres son largos o hay más de 6; verticales (columnas) si el eje es tiempo con pocos periodos.
+- **Tendencia**: líneas. Máximo 4 o 5; con más, resalta una y deja el resto en gris.
+- **Composición**: barras apiladas al 100%. Ojo: solo la primera serie (la que toca el eje) se compara bien.
+- **Distribución**: histograma o cajas. El promedio solo esconde lo importante.
+
+#### Tarjetas con sentido
+Una tarjeta necesita tres cosas: **valor, comparación y señal**. En *Formato, Valor de la etiqueta, fx* asignas el color con una medida:
+
+```dax
+Color KtV = IF([KtV Promedio] >= 1.2, "#0A736E", "#B3261E")
+```
+Agrega siempre un símbolo o un texto además del color, por ejemplo ▲ 2 pts.
+
+#### Jerarquías: bajar al detalle
+Una **jerarquía** es Año, Trimestre, Mes, Día. Con las flechas del visual el usuario baja de nivel (*drill down*) sin que hagas cuatro gráficos. Creas una arrastrando un campo sobre otro en el panel de datos.
+
+#### Página de detalle (obtener detalles)
+El usuario hace clic derecho en la barra "Norte" y salta a una página con las sesiones de Norte. Se arma así: creas la página, pones el campo `sede` en *Obtener detalles* y listo. Power BI agrega un botón para volver. Así la página principal queda limpia.
+
+#### Información sobre herramientas (tooltip)
+Al pasar el cursor, puedes mostrar un **mini informe**. Creas una página, en *Información de la página* activas *Permitir uso como información sobre herramientas*, y en el visual la eliges. Un gráfico de tendencia dentro del tooltip impresiona y no ocupa espacio.
+
+#### Accesibilidad que sí se nota
+- Contraste texto y fondo de al menos 4.5 a 1.
+- Texto alternativo en cada visual (*Formato, General*).
+- Orden de tabulación (*Vista, Panel de selección*).
+- Azul y naranja se distinguen casi siempre; rojo y verde, no.
+
+### Errores comunes
+- **Dos ejes Y en un gráfico.** El lector ve cruces que no existen. Mejor dos gráficos alineados.
+- **Eje cortado en barras.** Exagera. En líneas sí se permite, si lo dices.
+- **Todos los segmentadores posibles.** Más de 3 o 4 asustan. Los demás van al panel de filtros.
+- **Etiquetas en cada punto.** Marca solo el último, el máximo o el que importa.
+
 ### Ejercicios
 
 **Ejercicio.** Tu jefe pide "una torta con los costos de las 14 sedes". ¿Qué propones y cómo lo justificas?
@@ -2477,6 +4505,10 @@ IF([KtV Promedio] >= 1.2, " (cumple la meta de 1.2)", " (por debajo de la meta d
 **Ejercicio.** ¿Qué gráfico usas para: (a) sesiones por mes; (b) peso ganado contra caída de presión; (c) los 5 tipos de complicación más frecuentes?
 
 **Solución.** (a) líneas, (b) dispersión, (c) barras horizontales ordenadas.
+
+**Ejercicio.** El gerente quiere ver las 40 sedes de un vistazo y saber cuáles van mal. ¿Qué diseñas?
+
+**Solución.** Barras horizontales ordenadas con línea de meta, y color solo en las que están por debajo. Si son demasiadas, muestra las 10 peores y deja el resto en una tabla con formato condicional. Con clic en una sede, una página de detalle.
 
 ### Pasos de hoy
 - [ ] Construye 4 visuales: tarjeta, barras, líneas y una matriz.
@@ -2528,6 +4560,31 @@ De hallazgo estadístico a título de tablero:
 | Resultados t-test p=0.003 | La diferencia entre grupos es real, no azar (p = 0.003) |
 | Distribución de la variable | La mitad de los casos está por debajo de 4 |
 
+### Más a fondo
+#### Traducir estadística a lenguaje normal
+| Resultado | En el tablero |
+|---|---|
+| p < 0.001 | "Diferencia clara, no se explica por el azar" |
+| IC 95%: 3 a 13 | "Entre 3 y 13 mmHg menos" |
+| p = 0.40 | "Con estos datos no se ve diferencia" |
+| OR = 2.1 | "Cerca del doble de posibilidades" (y aclara que es *odds*) |
+
+Los datos técnicos van en una nota pequeña o en el tooltip. No los borres: quien sí sabe, los busca.
+
+#### Qué revisar antes de tomar la captura
+- El título dice la conclusión y no tiene siglas sin explicar.
+- Los números de las tarjetas coinciden con los de tu análisis en R. Compruébalo uno por uno.
+- Fuente de los datos, fecha y tu nombre abajo.
+- Se ve bien al 100% y en una pantalla de portátil.
+
+#### Exportar
+*Archivo, Exportar, Exportar a PDF* para el documento, y una captura PNG para el README. Sube también el `.pbix` si pesa poco y los datos se pueden publicar. Quien no tenga Power BI verá la captura: que se entienda sola.
+
+### Errores comunes
+- **Pasar todos los gráficos de R al tablero.** Elige los que cambian una decisión.
+- **Título con el nombre de la prueba** ("ANOVA de un factor"). Al público le importa el resultado.
+- **Usar "significativo"** sin explicar. En la calle significa "importante", y no es lo mismo.
+
 ### Pasos de hoy
 - [ ] Exporta desde R los resultados de tu proyecto a CSV (`write_csv`) y cárgalos en Power BI.
 - [ ] Construye una página con las tres franjas.
@@ -2546,6 +4603,82 @@ De hallazgo estadístico a título de tablero:
 
 - **¿Qué es la prueba de los 30 segundos?**
   Mostrar el tablero sin explicar y ver si la persona dice la conclusión en 30 segundos.
+
+
+## Examen de la semana 5
+
+1. Tienes `sesiones_enero.csv` y `sesiones_febrero.csv` con las mismas columnas. ¿Qué operación usas?
+   - a) Anular dinamización
+   - b) Columna condicional
+   - c) Combinar consultas
+   - d) Anexar consultas
+
+2. ¿Qué es el plegado de consultas?
+   - a) Ocultar pasos en el panel
+   - b) Comprimir el archivo .pbix
+   - c) Unir dos consultas en una
+   - d) Power Query traduce los pasos a una consulta que ejecuta el servidor
+
+3. ¿Cuál es una tabla de hechos?
+   - a) Pacientes
+   - b) Calendario
+   - c) Sedes
+   - d) Sesiones de diálisis
+
+4. Power BI creó una relación varios a varios entre `sesiones` y `maquinas`. ¿Qué revisas?
+   - a) Si falta una medida
+   - b) Si `maquinas[id]` tiene valores repetidos
+   - c) Si el calendario está marcado
+   - d) Si el informe está publicado
+
+5. ¿Qué debe ser medida y no columna calculada?
+   - a) El rango de edad para un segmentador
+   - b) El trimestre de una fecha
+   - c) El porcentaje de sesiones complicadas
+   - d) La categoría de peso del paciente
+
+6. `cantidad` = 2, 3 y `precio` = 10, 20. ¿Qué da `SUMX(t, t[cantidad]*t[precio])`?
+   - a) 150
+   - b) 80
+   - c) 75
+   - d) 50
+
+7. En la fila "Norte", ¿qué muestra `CALCULATE([Sesiones], maquinas[sede] = "Centro")`?
+   - a) Las de Norte
+   - b) Las sesiones de Centro
+   - c) Vacío
+   - d) Las de Norte más las de Centro
+
+8. El usuario elige 3 sedes y los porcentajes deben sumar 100% entre esas 3. ¿Qué usas?
+   - a) `ALLEXCEPT`
+   - b) `KEEPFILTERS`
+   - c) `REMOVEFILTERS`
+   - d) `ALLSELECTED`
+
+9. Quieres mostrar cómo se reparten los días de hospitalización de 2.000 pacientes. ¿Qué gráfico?
+   - a) Torta
+   - b) Histograma
+   - c) Tarjeta con el promedio
+   - d) Líneas
+
+10. ¿Cómo haces que el usuario pase de una barra a una página con el detalle de esa barra?
+   - a) Con un segmentador
+   - b) Con una jerarquía
+   - c) Con una medida rápida
+   - d) Con obtener detalles (drill through)
+
+**Respuestas**
+
+- 1d: Anexar pone una tabla debajo de otra, como UNION ALL.
+- 2d: Si se rompe, todas las filas viajan a tu equipo y se vuelve lento.
+- 3d: Los hechos son eventos que se cuentan o suman; las demás los describen.
+- 4b: La clave de la dimensión debe ser única.
+- 5c: Los porcentajes se calculan al momento, según los filtros.
+- 6b: 2×10 + 3×20 = 80. Multiplicar las sumas daría 5×30 = 150.
+- 7b: El filtro es sobre la misma columna, así que reemplaza al de la fila.
+- 8d: Respeta la selección del usuario e ignora solo los filtros del visual.
+- 9b: Es una pregunta de distribución. El promedio esconde a los que duraron 60 días.
+- 10d: La jerarquía baja de nivel dentro del mismo visual; obtener detalles lleva a otra página.
 
 
 # Semana 6: Power BI avanzado + certificación PL-300
@@ -2592,6 +4725,61 @@ RETURN
 ```
 Con los datos de práctica, febrero sube 34.4% y junio baja 11.8%. Es lo mismo que obtuviste con LAG en SQL.
 
+### Más a fondo
+#### Todas salen de la misma idea
+`CALCULATE(medida, función que devuelve otro grupo de fechas)`. Cambias solo la función:
+
+| Quiero | Función |
+|---|---|
+| Acumulado del año | `DATESYTD(Calendario[Date])` |
+| Acumulado del trimestre, del mes | `DATESQTD`, `DATESMTD` |
+| Mes anterior completo | `PREVIOUSMONTH(Calendario[Date])` |
+| Año anterior completo | `PREVIOUSYEAR(Calendario[Date])` |
+| Mismo periodo del año pasado | `SAMEPERIODLASTYEAR(Calendario[Date])` |
+| Mover N periodos | `DATEADD(Calendario[Date], -3, MONTH)` |
+| Últimos 90 días | `DATESINPERIOD(Calendario[Date], MAX(Calendario[Date]), -90, DAY)` |
+
+`TOTALYTD([Costo], fechas)` es un atajo de `CALCULATE([Costo], DATESYTD(fechas))`.
+
+#### DATEADD y PREVIOUSMONTH no son iguales
+Si el usuario filtra del 1 al 10 de junio, `DATEADD(..., -1, MONTH)` da del 1 al 10 de mayo: comparación justa. `PREVIOUSMONTH` da **todo** mayo. Con el mes en curso, eso muestra una caída que no existe.
+
+#### Acumulado del año anterior
+Las funciones se pueden poner una dentro de otra:
+```dax
+Costo Acum Año Ant =
+CALCULATE( [Costo Acumulado], SAMEPERIODLASTYEAR(Calendario[Date]) )
+
+Crecimiento Acum % =
+VAR act = [Costo Acumulado]
+VAR ant = [Costo Acum Año Ant]
+RETURN DIVIDE(act - ant, ant)
+```
+
+#### Media móvil de 3 meses
+```dax
+KtV Movil 3M =
+CALCULATE( [KtV Promedio],
+    DATESINPERIOD(Calendario[Date], MAX(Calendario[Date]), -3, MONTH) )
+```
+
+#### Que no se dibuje el futuro
+El calendario llega hasta diciembre y el acumulado dibuja una línea plana hasta allá. Se corta así:
+```dax
+Costo Acum Limpio =
+VAR ultima = CALCULATE(MAX(sesiones[fecha]), REMOVEFILTERS())
+RETURN IF( MIN(Calendario[Date]) <= ultima, [Costo Acumulado] )
+```
+
+#### Año fiscal
+Si el año de la empresa termina el 30 de junio: `DATESYTD(Calendario[Date], "06-30")`.
+
+### Errores comunes
+- **Poner en el eje la fecha de los hechos.** Usa siempre la del calendario.
+- **Calendario con huecos o que no cubre años completos.** Las funciones de tiempo fallan o dan vacío.
+- **Meses en orden alfabético** (abr, ago, dic). *Ordenar por columna*, Mes Nro.
+- **Comparar contra un año que no está en los datos.** Sale en blanco y está bien: no lo cambies por 0.
+
 ### Ejercicios
 
 **Ejercicio.** `[Costo Año Anterior]` sale en blanco en todas las filas. Da dos causas posibles.
@@ -2608,6 +4796,14 @@ Costo Trim Anterior = CALCULATE([Costo], DATEADD(Calendario[Date], -1, QUARTER))
 **Ejercicio.** Hoy es 10 de julio y tu tablero dice que julio cayó 68% contra junio. ¿Qué pasa y cómo lo comunicas?
 
 **Solución.** Compara 10 días contra un mes completo. Opciones: mostrar solo meses cerrados, o comparar los mismos 10 días del mes anterior. Y avisarlo en el título.
+
+**Ejercicio.** Escribe la medida "Sesiones de los últimos 30 días", contando desde la última fecha visible.
+
+**Solución.** `Ses 30d = CALCULATE([Sesiones], DATESINPERIOD(Calendario[Date], MAX(Calendario[Date]), -30, DAY))`
+
+**Ejercicio.** El usuario ve el 12 de julio. `[Mes Anterior]` hecho con `PREVIOUSMONTH` muestra 40 y julio lleva 15. ¿Cómo haces la comparación justa?
+
+**Solución.** Con `DATEADD(Calendario[Date], -1, MONTH)` y limitando a los días ya transcurridos: compara del 1 al 12 de junio contra del 1 al 12 de julio.
 
 ### Pasos de hoy
 - [ ] Crea las 5 medidas y muéstralas en una matriz por mes.
@@ -2668,6 +4864,50 @@ Modelo semántico  ← se actualiza 6:00 y 13:00
 Informe  ──►  Aplicación "Unidad Renal"  ──►  Gerencia (solo ve)
 ```
 
+### Más a fondo
+#### Roles del área de trabajo
+| Rol | Puede |
+|---|---|
+| Administrador | todo, incluso borrar el área y manejar permisos |
+| Miembro | publicar, editar, agregar personas con rol igual o menor |
+| Colaborador | crear y editar contenido, sin manejar personas |
+| Visor | solo ver. Es el único al que se le aplica RLS |
+
+#### Publicar, paso a paso
+1. En Desktop, *Inicio, Publicar*, y eliges el área.
+2. En el Servicio aparecen dos cosas: el **informe** y su **modelo semántico**.
+3. En el modelo, *Configuración*: credenciales de la fuente, puerta de enlace y horario.
+4. Revisa el **historial de actualización**: ahí están los errores.
+5. Crea la **aplicación** para los usuarios finales.
+
+Al publicar de nuevo con el mismo nombre se reemplaza, y los usuarios conservan el mismo enlace.
+
+#### Informe y panel no son lo mismo
+| | Informe | Panel |
+|---|---|---|
+| Páginas | varias | una |
+| Origen | un modelo | varios |
+| Filtros | sí | no |
+| Alertas por valor | no | sí, en tarjetas |
+| Se crea en | Desktop o Servicio | solo Servicio |
+
+#### Límites de actualización
+Pro: 8 veces al día. Premium o Fabric: 48. Una fuente en la nube (SQL de Azure, SharePoint en línea) **no** necesita puerta de enlace. Un Excel en tu disco, sí, y el computador debe estar encendido. Truco práctico: guarda el Excel en **OneDrive o SharePoint** y te evitas la puerta.
+
+La puerta de enlace tiene dos modos: **estándar** (para todo el equipo, en un servidor siempre encendido) y **personal** (solo para ti).
+
+#### Actualización incremental
+Con millones de filas no tiene sentido recargar 5 años cada mañana. Se define: guarda 5 años, actualiza solo los últimos 10 días. Usa los parámetros `RangeStart` y `RangeEnd` de Power Query.
+
+#### Compartir, de menor a mayor alcance
+Enlace directo a una persona, área de trabajo para el equipo, **aplicación** para el público general. *Publicar en la web* lo hace visible para **cualquiera en internet**: jamás con datos de pacientes.
+
+### Errores comunes
+- **Compartir con acceso al área a quien solo consulta.** Dale la aplicación o el rol de visor.
+- **Cambiaste tu contraseña y el informe dejó de actualizarse.** Actualiza las credenciales del modelo.
+- **Editar en el Servicio y también en Desktop.** Al publicar pierdes lo editado en la web.
+- **Suponer que se actualiza solo.** Hasta que configures el horario, no lo hace.
+
 ### Ejercicios
 
 **Ejercicio.** Tu informe lee un Excel de tu computador. El lunes el gerente ve datos viejos. ¿Por qué y qué opciones tienes?
@@ -2677,6 +4917,10 @@ Informe  ──►  Aplicación "Unidad Renal"  ──►  Gerencia (solo ve)
 **Ejercicio.** ¿Qué rol le das a: (a) quien solo consulta; (b) un compañero que edita informes; (c) quien administra permisos?
 
 **Solución.** (a) visor, o mejor acceso por la aplicación; (b) colaborador; (c) administrador. Siempre el mínimo necesario.
+
+**Ejercicio.** El informe lee una base PostgreSQL en un servidor de la clínica y falla cada noche con "no se puede conectar a la puerta de enlace". ¿Qué revisas, en orden?
+
+**Solución.** (1) Que el equipo de la puerta esté encendido y con internet. (2) Que el servicio de la puerta esté corriendo. (3) Que la fuente esté agregada a esa puerta con credenciales vigentes. (4) Que desde ese equipo se llegue al servidor de la base.
 
 ### Pasos de hoy
 - [ ] Intenta entrar a app.powerbi.com con tu correo universitario. Si no puedes, haz el módulo de Microsoft Learn y sigue: no te detengas por esto.
@@ -2741,6 +4985,42 @@ Filtro del rol dinámico, puesto sobre la tabla `maquinas`:
     )
 ```
 
+### Más a fondo
+#### El modelo dinámico completo
+```texto
+usuarios (correo, id_persona)
+   |1
+   |*
+permisos (id_persona, sede)      <- una fila por persona y sede
+   |*
+   |1
+sedes (sede)
+   |1
+   |*
+maquinas ... sesiones
+```
+El filtro va en la tabla `permisos` (`[correo] = USERPRINCIPALNAME()`) y tiene que viajar hasta `sesiones`. Entre `permisos` y `sedes` el filtro va contra la dirección normal, así que se marca *ambas direcciones* con la casilla **Aplicar filtro de seguridad en ambas direcciones**. La otra opción es la de la lección, con `IN CALCULATETABLE`, que evita esa relación.
+
+#### Probarlo de verdad
+1. En Desktop: *Ver como*, marca **Otro usuario**, escribe un correo de tu tabla, y marca también el rol. Si olvidas marcar el rol, no pasa nada.
+2. En el Servicio: modelo, *Seguridad*, tres puntos, *Probar como rol*.
+3. Prueba tres casos: alguien con una sede, alguien con dos, y **alguien que no está en la tabla**. Este último debe ver el informe vacío, nunca completo.
+
+#### Lo que RLS no protege
+- **Totales que delatan.** Si hay una tarjeta con el promedio nacional calculado en otra tabla sin filtro, se sigue viendo.
+- **Exportaciones.** Quien puede ver una fila puede exportarla y enviarla.
+- **Columnas sensibles.** La cédula se quita del modelo, o se protege con OLS.
+- **Copias del .pbix.** Quien tenga el archivo tiene todos los datos. El archivo nunca se envía por correo.
+
+#### Datos personales en Colombia
+La Ley 1581 de 2012 trata los datos de salud como **sensibles**: piden autorización expresa, uso solo para la finalidad informada y medidas de seguridad. Regla práctica para tableros: si no necesitas nombre ni cédula para decidir, no los cargues. Un código interno basta.
+
+### Errores comunes
+- **Probar con tu propio usuario.** Eres administrador: lo ves todo y crees que falló.
+- **Roles que se suman.** Si una persona está en Norte y en Centro, ve **las dos**. Los roles amplían, no restringen entre sí.
+- **`USERNAME()` en vez de `USERPRINCIPALNAME()`.** En Desktop devuelve `EQUIPO\usuario` y no coincide con el correo.
+- **Mayúsculas y espacios en la tabla de correos.** Un espacio al final deja a la persona sin datos.
+
 ### Ejercicios
 
 **Ejercicio.** Un coordinador que es *miembro* del área de trabajo dice que ve todas las sedes. ¿Está dañado el RLS?
@@ -2750,6 +5030,10 @@ Filtro del rol dinámico, puesto sobre la tabla `maquinas`:
 **Ejercicio.** Una persona cubre dos sedes. ¿Cómo lo resuelves en la forma dinámica?
 
 **Solución.** Con dos filas en `permisos`: el mismo correo con cada sede. El filtro con `IN` ya lo soporta.
+
+**Ejercicio.** El gerente nacional debe ver todas las sedes. ¿Cómo lo resuelves sin crear 40 filas en `permisos`?
+
+**Solución.** Un segundo rol "Nacional" sin filtro, asignado solo a esa persona. O una columna `ve_todo` en usuarios y la condición `ve_todo = TRUE || sede IN (...)`. La primera es más fácil de revisar en una auditoría.
 
 ### Pasos de hoy
 - [ ] Crea el rol estático "Norte" y pruébalo con *Ver como*.
@@ -2813,6 +5097,41 @@ Perfilado de datos (calidad y distribución de columnas), modos Importar y Direc
 | Frescura | según la actualización | casi al momento |
 | Úsalo si | cabe en memoria (lo normal) | volumen enorme o dato muy reciente |
 
+### Más a fondo
+#### Mapa de temas por área
+**Preparar los datos**
+- Conectar a fuentes, credenciales, parámetros, Importar o DirectQuery.
+- Calidad, distribución y perfil de columnas. Nulos, errores, tipos.
+- Anexar, combinar, dinamizar y anular dinamización, columnas nuevas.
+
+**Modelar**
+- Estrella, cardinalidad, dirección, dimensiones con varios roles (`USERELATIONSHIP`).
+- Medidas, CALCULATE, tiempo, iteradores, tablas calculadas, grupos de cálculo.
+- Rendimiento: quitar columnas, reducir cardinalidad, analizador.
+
+**Visualizar**
+- Elegir visual, formato condicional, marcadores, página de detalle, tooltips.
+- Sincronizar segmentadores, diseño para móvil, accesibilidad.
+- Analizar: líneas de tendencia y previsión, grupos, valores atípicos, visuales de IA.
+
+**Administrar**
+- Áreas y roles, aplicaciones, RLS, puerta de enlace, actualización, etiquetas de confidencialidad.
+
+#### Temas nuevos en 5 líneas
+- **Dinamizar**: de filas a columnas. **Anular dinamización**: de columnas a filas. Si tu Excel tiene una columna por mes, *Anular dinamización de otras columnas* lo deja listo para graficar.
+- **Marcadores**: guardan el estado de la página (filtros, visuales visibles). Con botones, permiten cambiar entre vistas.
+- **Parámetros de campo**: el usuario elige qué medida o qué eje ver.
+- **Visuales de IA**: *Influenciadores clave* (qué factores empujan un resultado) y *Árbol de descomposición* (abrir un número por niveles).
+- **Copilot** en Power BI: resume y ayuda a escribir medidas. Exige capacidad de pago y no reemplaza saber DAX.
+
+#### Reducir el tamaño del modelo
+La **cardinalidad** (cuántos valores distintos tiene una columna) pesa más que el número de filas. Una columna con fecha y hora al segundo ocupa muchísimo. Sepárala en fecha y hora, o quita los segundos. Quita los identificadores que no usas.
+
+### Errores comunes
+- **Estudiar solo DAX.** Preparar datos y visualizar pesan lo mismo.
+- **Memorizar menús.** Hay casos: qué harías y por qué.
+- **Ignorar administración por ser "lo aburrido".** Son 15 a 20% de puntos relativamente fáciles.
+
 ### Ejercicios
 
 **Ejercicio.** Tabla de 2 mil millones de filas y necesitas datos con pocos minutos de retraso. ¿Importar o DirectQuery?
@@ -2826,6 +5145,14 @@ Perfilado de datos (calidad y distribución de columnas), modos Importar y Direc
 **Ejercicio.** En Power Query, ¿qué opción te muestra el porcentaje de valores válidos, con error y vacíos?
 
 **Solución.** *Vista, Calidad de columna*. Al lado están *Distribución* y *Perfil de columna*.
+
+**Ejercicio.** Tu Excel tiene columnas `sede, ene, feb, mar...`. ¿Qué transformación necesitas y qué resulta?
+
+**Solución.** *Anular dinamización de otras columnas* con `sede` seleccionada. Queda `sede, atributo, valor`; renombras `atributo` a `mes`. Ahora hay una fila por sede y mes, y se puede graficar.
+
+**Ejercicio.** El modelo pesa 900 MB y tiene 20 millones de filas. ¿Qué dos cosas revisas primero?
+
+**Solución.** Las columnas de mayor cardinalidad (identificadores únicos, fecha con hora, textos libres) y las columnas que nadie usa. Quitar o partir una de esas suele bajar más que quitar filas.
 
 ### Pasos de hoy
 - [ ] Abre la guía oficial en español y haz el semáforo completo.
@@ -2880,6 +5207,28 @@ Registro de errores (cópialo en una hoja de cálculo):
 | 12 | RLS | Pensé que limitaba a miembros | Solo limita a visores |
 | 27 | DAX | Confundí ALL y ALLSELECTED | ALLSELECTED respeta al usuario |
 
+### Más a fondo
+#### Un simulacro completo, aquí mismo
+En **Repasar, Exámenes** tienes una práctica de PL-300 en español con reloj y corrección. Haz esa primero y luego la práctica oficial de Microsoft, que es gratuita.
+
+#### Tipos de pregunta que te van a salir
+- **Opción única** y **opción múltiple** (dice cuántas elegir).
+- **Arrastrar y ordenar** pasos. Hay más opciones que casillas.
+- **Completar DAX** con listas desplegables.
+- **Caso de estudio**: una empresa con varias pestañas de requisitos y 5 a 8 preguntas. Lee primero las preguntas y después busca en el caso.
+- **Series sí o no**: el mismo escenario con soluciones distintas. **No se puede volver atrás** en esas.
+
+#### Manejo del tiempo
+100 minutos para unas 40 a 60 preguntas: cerca de 2 minutos cada una. Reserva 25 para el caso de estudio. Durante el examen puedes consultar Microsoft Learn en una ventana, pero gasta tu tiempo: úsalo solo para confirmar una duda puntual.
+
+#### Después de calificar
+Por cada falla escribe la **regla**, no la respuesta. "La C" no sirve mañana. "DirectQuery cuando los datos deben estar al minuto y no caben en memoria" sí.
+
+### Errores comunes
+- **Repetir el mismo simulacro hasta sacar 95%.** Memorizas las respuestas. Usa otro banco.
+- **Páginas de "preguntas reales filtradas".** Violan el acuerdo del examen, te pueden anular el certificado y muchas respuestas están mal.
+- **Hacerlo con el celular al lado.** El día real no lo tendrás.
+
 ### Pasos de hoy
 - [ ] Haz la evaluación de práctica **oficial y gratuita** de Microsoft (enlace abajo), cronometrada.
 - [ ] Clasifica todos los errores con la tabla.
@@ -2931,6 +5280,33 @@ Plan de repaso hasta el examen, sin afectar el plan principal:
 | 3 días antes | Último simulacro |
 | 1 día antes | Descansar. Nada nuevo |
 
+### Más a fondo
+#### Pasos para agendar, en orden
+1. Entra a la página oficial del PL-300 en Microsoft Learn y elige **Programar examen**.
+2. Inicia sesión con una cuenta **personal** de Microsoft. Si usas la de la universidad o la empresa, pierdes el certificado el día que te la cierren.
+3. Completa el perfil con tu nombre exacto del documento.
+4. Pearson VUE te muestra centros de examen y horarios en línea.
+5. Elige idioma: español está disponible.
+
+#### ¿En línea o en un centro?
+| | En línea | Centro |
+|---|---|---|
+| Ventaja | sin desplazarte | equipo e internet asegurados |
+| Riesgo | internet, ruido, alguien entra al cuarto | pocos centros en la región |
+
+Si tu internet falla seguido, busca un centro aunque quede en otra ciudad. En línea: haz la prueba del sistema el día anterior, cierra VPN y antivirus corporativos, y ten el documento a mano.
+
+#### Renovar es gratis
+El certificado dura **un año** y se renueva con una evaluación corta, en línea, gratuita y con apuntes. Abre 6 meses antes de vencer. Pon un recordatorio.
+
+#### Mientras tanto, en tu hoja de vida
+*"PL-300 (Power BI Data Analyst), en preparación, examen previsto para [mes]"*. Es verdad, y muestra dirección.
+
+### Errores comunes
+- **Pagar y luego estudiar por presión.** Funciona a pocos y sale caro.
+- **Reprogramar tarde.** Mira en la página cuántas horas antes se puede mover sin perder el pago.
+- **Aplazar sin fecha.** Si no agendas hoy, escribe el día en que vuelves a decidir.
+
 ### Pasos de hoy
 - [ ] Decide: agendar (si cumples las dos condiciones) o fijar la fecha del próximo simulacro.
 - [ ] Escribe tu plan de repaso con fechas reales.
@@ -2948,6 +5324,82 @@ Plan de repaso hasta el examen, sin afectar el plan principal:
 
 - **¿Qué estudias el día antes del examen?**
   Nada nuevo: descansar.
+
+
+## Examen de la semana 6
+
+1. Estás viendo del 1 al 10 de junio. ¿Qué devuelve `PREVIOUSMONTH`?
+   - a) Del 1 al 10 de junio del año pasado
+   - b) Los últimos 30 días
+   - c) Del 1 al 10 de mayo
+   - d) Todo mayo
+
+2. `TOTALYTD([Costo], Calendario[Date])` equivale a...
+   - a) `SUM([Costo])`
+   - b) `CALCULATE([Costo], DATESYTD(Calendario[Date]))`
+   - c) `CALCULATE([Costo], ALL(Calendario))`
+   - d) `CALCULATE([Costo], PREVIOUSYEAR(Calendario[Date]))`
+
+3. ¿Qué necesita una puerta de enlace?
+   - a) Una base de datos dentro de la red de la clínica
+   - b) Una base en Azure SQL
+   - c) Un Excel en SharePoint en línea
+   - d) Un panel del Servicio
+
+4. ¿Cuál de estos se crea **solo** en el Servicio?
+   - a) Una medida
+   - b) El panel (dashboard)
+   - c) Una relación
+   - d) El informe
+
+5. Un compañero debe crear y editar informes, pero no manejar personas. ¿Qué rol?
+   - a) Administrador
+   - b) Colaborador
+   - c) Visor
+   - d) Miembro
+
+6. ¿A quién se le aplica RLS en el Servicio?
+   - a) A los visores
+   - b) A los miembros
+   - c) A los administradores
+   - d) A todos
+
+7. Una persona pertenece a los roles Norte y Centro. ¿Qué ve?
+   - a) Nada, porque se contradicen
+   - b) Solo Norte, el primero
+   - c) Un error
+   - d) Las filas de las dos sedes
+
+8. Un Excel tiene una columna por mes. ¿Qué transformación lo deja listo para analizar?
+   - a) Anexar
+   - b) Agrupar por
+   - c) Dinamizar columna
+   - d) Anular dinamización
+
+9. ¿Qué reduce más el tamaño de un modelo importado?
+   - a) Cambiar los colores del informe
+   - b) Ocultar tablas
+   - c) Agregar medidas
+   - d) Quitar columnas con muchos valores distintos
+
+10. En un simulacro acertaste adivinando. ¿Cómo lo cuentas?
+   - a) Como acierto
+   - b) Como medio punto
+   - c) No se cuenta
+   - d) Como error: hay que estudiarlo
+
+**Respuestas**
+
+- 1d: Para el mismo tramo de mayo se usa `DATEADD(..., -1, MONTH)`.
+- 2b: Es un atajo del mismo cálculo.
+- 3a: Solo las fuentes locales necesitan el puente hacia la nube.
+- 4b: El panel ancla piezas de varios informes en una sola página.
+- 5b: Es el menor rol que permite editar contenido.
+- 6a: Los demás roles tienen permiso de edición y ven todas las filas.
+- 7d: Los permisos de los roles se suman.
+- 8d: Pasa los meses de columnas a filas.
+- 9d: El motor comprime por valores repetidos; una columna de valores únicos casi no comprime. Ocultar no libera nada.
+- 10d: El simulacro sirve para encontrar lo que no sabes.
 
 
 # Semana 7: Excel avanzado y storytelling con datos
@@ -3001,6 +5453,52 @@ Limpiar un nombre con espacios de más:
 ```
 Convierte tus rangos en **Tabla** (Ctrl+T): así escribes `sesiones[costo]` en vez de `$F$2:$F$245`, y crece sola.
 
+### Más a fondo
+#### Las funciones de texto que limpian el 90% de los casos
+| Quiero | Fórmula | Resultado con `" MON-045 "` |
+|---|---|---|
+| Quitar espacios de sobra | `=ESPACIOS(A2)` | `MON-045` |
+| Los 3 primeros | `=IZQUIERDA(ESPACIOS(A2); 3)` | `MON` |
+| Los 3 últimos | `=DERECHA(ESPACIOS(A2); 3)` | `045` |
+| Desde la posición 5, 3 letras | `=EXTRAE(ESPACIOS(A2); 5; 3)` | `045` |
+| Dónde está el guion | `=HALLAR("-"; ESPACIOS(A2))` | `4` |
+| Lo que va antes del guion | `=TEXTOANTES(ESPACIOS(A2); "-")` | `MON` |
+| Unir con separador | `=UNIRCADENAS(" "; VERDADERO; A2; B2)` | |
+| Texto a número | `=VALOR("045")` | `45` |
+
+`TEXTOANTES`, `TEXTODESPUES` y `DIVIDIRTEXTO` existen en Microsoft 365. En versiones viejas se combinan `IZQUIERDA` y `HALLAR`.
+
+Si `ESPACIOS` no quita un espacio, es un **espacio duro** que viene de páginas web: `=ESPACIOS(SUSTITUIR(A2; CARACTER(160); " "))`.
+
+#### Matrices dinámicas: una fórmula, muchas celdas
+- `=FILTRAR(sesiones; sesiones[sede]="Norte"; "Nada")`: el WHERE.
+- `=UNICOS(sesiones[sede])`: el DISTINCT.
+- `=ORDENAR(rango; 2; -1)`: el ORDER BY, por la columna 2 de mayor a menor.
+- `=LET(kg; B2-C2; SI(kg>3; "alto"; "normal"))`: pone nombre a un cálculo para no repetirlo.
+
+El resultado se **desborda** hacia abajo. Si hay algo escrito en el camino, sale `#¡DESBORDAMIENTO!`.
+
+#### Buscar con dos condiciones
+Con BUSCARX: `=BUSCARX(1; (t[sede]=F2)*(t[mes]=G2); t[costo])`. Multiplicar dos condiciones equivale a un Y: solo da 1 donde ambas se cumplen.
+
+#### Referencia mixta, el ejemplo clásico
+Una tabla de multiplicar en B2:F6, con números en la fila 1 y en la columna A: `=$A2*B$1`. `$A` deja quieta la columna A; `$1` deja quieta la fila 1. Una sola fórmula llena todo. Si entiendes esta, ya dominas el signo `$`.
+
+#### Leer los errores
+| Error | Significa |
+|---|---|
+| `#N/D` | no encontró el valor |
+| `#¡DIV/0!` | divide por cero o por vacío |
+| `#¡REF!` | borraste una celda que la fórmula usaba |
+| `#¡VALOR!` | mezcla texto con números |
+| `#¿NOMBRE?` | función mal escrita o que no existe en tu versión |
+
+### Errores comunes
+- **Números guardados como texto** (triángulo verde en la esquina). SUMA los ignora. Selecciona, *Convertir en número*.
+- **`SI.ERROR(...; 0)` en todo.** El informe se ve limpio y la cifra es falsa. Usa un texto que avise: "revisar".
+- **Rangos sueltos (A2:A500)** que no crecen. Convierte en tabla con Ctrl+T.
+- **BUSCARV sin el `FALSO` final.** Devuelve cualquier cosa parecida.
+
 ### Ejercicios
 
 **Ejercicio.** En la fórmula de Kt/V, ¿por qué la condición `B2=""` va de primera?
@@ -3014,6 +5512,14 @@ Convierte tus rangos en **Tabla** (Ctrl+T): así escribes `sesiones[costo]` en v
 **Ejercicio.** BUSCARV devuelve #N/D, pero ves el código en ambas tablas. Da tres causas.
 
 **Solución.** Espacios de más (usa ESPACIOS), un código es texto y el otro número, o caracteres invisibles copiados de una página web (usa LIMPIAR).
+
+**Ejercicio.** En A2 dice `Torres, Ana`. Escribe una fórmula que devuelva `Ana Torres`.
+
+**Solución.** En Microsoft 365: `=TEXTODESPUES(A2; ", ") & " " & TEXTOANTES(A2; ",")`. En cualquier versión: `=EXTRAE(A2; HALLAR(","; A2)+2; 50) & " " & IZQUIERDA(A2; HALLAR(","; A2)-1)`.
+
+**Ejercicio.** Escribe la fórmula que cuenta las sesiones de Norte con Kt/V menor a 1.2 y mayor que 0.
+
+**Solución.** `=CONTAR.SI.CONJUNTO(sesiones[sede]; "Norte"; sesiones[ktv]; "<1,2"; sesiones[ktv]; ">0")`. El criterio va entre comillas con su signo. Con configuración colombiana el decimal es coma.
 
 ### Pasos de hoy
 - [ ] Abre `sesiones.csv` y `pacientes.csv` en Excel y conviértelas en Tabla.
@@ -3067,6 +5573,42 @@ Pacientes := DISTINCTCOUNT(sesiones[paciente_id])
 Costo por paciente := DIVIDE(SUM(sesiones[costo]), [Pacientes])
 ```
 
+### Más a fondo
+#### Campo calculado: lo que hace y lo que no
+En *Analizar, Campos, elementos y conjuntos, Campo calculado* puedes crear `=costo/duracion`. Excel **primero suma y después divide**: suma de costo entre suma de duración. Eso es correcto para una razón. Pero si pones `=cantidad*precio`, multiplica los totales y el resultado está mal. Para eso agrega la columna en los datos, o usa Power Pivot con `SUMX`.
+
+#### Agrupar números
+Clic derecho en una edad, *Agrupar*, de 0 a 100 en intervalos de 10: tienes un histograma en 5 segundos. Si la opción aparece apagada, hay una celda vacía o con texto en esa columna.
+
+#### Mostrar valores como, los más útiles
+| Opción | Responde |
+|---|---|
+| % del total general | ¿cuánto pesa cada celda? |
+| % del total de columnas | dentro de cada mes, ¿cómo se reparte por sede? |
+| Diferencia de, (anterior) | ¿cuánto cambió frente al mes pasado? |
+| Total en... | acumulado |
+| Clasificar de mayor a menor | puesto |
+
+#### Escala de tiempo
+*Analizar, Insertar escala de tiempo*: una barra para arrastrar y elegir meses. Solo aparece si la columna es **fecha real**, no texto.
+
+#### Relacionar tablas sin BUSCARV
+1. Convierte cada rango en tabla y ponle nombre.
+2. *Datos, Relaciones, Nueva*: `sesiones[paciente_id]` con `pacientes[id]`.
+3. Inserta la tabla dinámica *desde el modelo de datos*.
+4. Arrastra campos de las dos tablas a la vez.
+
+Con esto manejas más de un millón de filas, porque el modelo comprime los datos y no vive en la hoja.
+
+#### Diseño que se agradece
+*Diseño de informe, Tabular* y *Repetir todas las etiquetas*: queda como tabla limpia, lista para copiar. Clic derecho, *Opciones*: desactiva *Autoajustar anchos al actualizar* para que no se te mueva todo.
+
+### Errores comunes
+- **Datos de origen con filas de total.** Se suman dos veces.
+- **Encabezados vacíos o combinados.** La tabla dinámica no se crea.
+- **"Cuenta de costo" en vez de "Suma de costo".** Hay textos o vacíos en la columna.
+- **Escribir encima de la tabla dinámica.** Al actualizar se pierde. Copia y pega como valores en otra hoja.
+
 ### Ejercicios
 
 **Ejercicio.** Necesitas las sesiones por mes y sede, y qué porcentaje representa cada sede en su mes. ¿Cómo lo armas?
@@ -3076,6 +5618,10 @@ Costo por paciente := DIVIDE(SUM(sesiones[costo]), [Pacientes])
 **Ejercicio.** Actualizaste los datos de origen y la tabla dinámica sigue igual. ¿Por qué?
 
 **Solución.** No se actualiza sola: *Datos, Actualizar todo*. Y si agregaste filas fuera del rango original, no las ve; por eso conviene que el origen sea una Tabla (Ctrl+T).
+
+**Ejercicio.** El director quiere ver, por EPS, los meses en columnas y cada celda como diferencia frente al mes anterior. ¿Cómo lo armas?
+
+**Solución.** Filas: EPS. Columnas: fecha agrupada por mes. Valores: suma de costo. Clic derecho en un valor, *Mostrar valores como, Diferencia de*, campo base *mes*, elemento base *(anterior)*. Enero queda vacío: no tiene con qué comparar.
 
 ### Pasos de hoy
 - [ ] Arma una tabla dinámica con sesiones y máquinas relacionadas en el modelo de datos, sin BUSCARV.
@@ -3129,6 +5675,48 @@ Una función en M que limpia un texto, para reutilizar:
 ```
 Se usa en *Agregar columna, Invocar función personalizada*.
 
+### Más a fondo
+#### Qué hace por dentro "De una carpeta"
+Excel crea cuatro cosas: una **consulta de ejemplo** (toma el primer archivo), un **parámetro** (qué archivo), una **función** (los pasos que hiciste sobre el ejemplo) y la **consulta final** (aplica la función a cada archivo y junta todo). Si editas la consulta de ejemplo, cambias el tratamiento de **todos** los archivos. Entender eso te quita el miedo a las cinco consultas que aparecen solas.
+
+Antes de combinar, filtra la lista: solo extensión `.xlsx`, y quita los que empiezan por `~$`, que son temporales de Excel abiertos por alguien.
+
+#### Un parámetro para la ruta
+*Administrar parámetros, Nuevo*: nombre `RutaCarpeta`, tipo texto. En el editor avanzado:
+```m
+Origen = Folder.Files(RutaCarpeta)
+```
+O léelo de una celda para que lo cambie cualquiera, sin abrir Power Query:
+```m
+RutaCarpeta = Excel.CurrentWorkbook(){[Name="ruta"]}[Content]{0}[Column1]
+```
+
+#### Función propia con dos argumentos
+```m
+(peso_pre as nullable number, peso_post as nullable number) as nullable number =>
+let
+    kg = if peso_pre = null or peso_post = null then null else peso_pre - peso_post,
+    revisado = if kg <> null and (kg < 0 or kg > 8) then null else kg
+in
+    Number.Round(revisado, 1)
+```
+Los valores imposibles salen como null en vez de dañar el promedio.
+
+#### Documentar para otra persona
+- Renombra cada paso: `Quita cancelados` en vez de `Filas filtradas3`.
+- Clic derecho en el paso, *Propiedades*: escribe **por qué**.
+- Agrupa las consultas en carpetas: *Origen*, *Transformación*, *Salida*.
+- Desactiva *Habilitar carga* en las intermedias.
+
+#### Actualizar al abrir
+*Consultas y conexiones*, clic derecho, *Propiedades*: *Actualizar al abrir el archivo* y *cada N minutos*. Una tabla dinámica basada en la consulta necesita *Actualizar todo* (Ctrl+Alt+F5).
+
+### Errores comunes
+- **El paso "Tipo cambiado" automático** menciona columnas por nombre. Si una falta, todo falla. Muévelo al final.
+- **Rutas personales** (`C:\Users\samuel\...`). En otro equipo no existen. Usa un parámetro.
+- **Un archivo con una hoja de nombre distinto.** Elige la hoja por posición o pide que se estandarice.
+- **Combinar 200 archivos pesados en cada apertura.** Guarda los meses cerrados en un archivo histórico.
+
 ### Ejercicios
 
 **Ejercicio.** Al juntar los archivos de la carpeta aparece un error: "No se encontró la columna Costo". ¿Qué pudo pasar?
@@ -3138,6 +5726,10 @@ Se usa en *Agregar columna, Invocar función personalizada*.
 **Ejercicio.** Quieres saber de qué archivo vino cada fila. ¿Se puede?
 
 **Solución.** Sí. Al combinar la carpeta, conserva la columna `Source.Name`, que trae el nombre del archivo. De ahí puedes sacar el mes.
+
+**Ejercicio.** Los archivos traen 3 filas de título antes del encabezado. ¿Qué pasos agregas y en cuál consulta?
+
+**Solución.** En la **consulta de ejemplo**: *Quitar filas superiores* (3) y luego *Usar la primera fila como encabezado*. Al estar ahí, se aplica a todos los archivos.
 
 ### Pasos de hoy
 - [ ] Divide `sesiones.csv` en 3 archivos (uno por mes) dentro de una carpeta.
@@ -3203,6 +5795,49 @@ ax.set_title("Las infecciones cayeron a la mitad tras el nuevo protocolo", loc="
 plt.tight_layout(); plt.show()
 ```
 
+### Más a fondo
+#### Dato y tinta
+Edward Tufte propuso una idea simple: de toda la tinta de un gráfico, ¿cuánta muestra datos? Lo demás es candidato a borrarse. Prueba esto con cualquier gráfico: borra un elemento. ¿Se entiende igual? Entonces sobraba.
+
+**Chartjunk** es lo que se agrega por adornar: 3D, sombras, degradados, texturas, iconos repetidos, rejillas oscuras. El 3D además **engaña**: la barra de adelante se ve más grande.
+
+#### Los atributos que el ojo ve antes de pensar
+Color, tamaño, posición, grosor, forma. Tu cerebro los detecta en menos de medio segundo. Si usas uno solo para lo importante, el lector lo encuentra sin buscar. Si usas todos a la vez, no destaca nada.
+
+#### Anotar encima del gráfico
+La leyenda obliga a ir y volver. Escribe el nombre **junto a la línea** y explica el cambio **en el punto donde ocurre**:
+
+```python
+import matplotlib.pyplot as plt
+m = ["Ene","Feb","Mar","Abr","May","Jun"]
+norte, centro = [7,6,3,4,4,2], [5,6,4,3,5,4]
+fig, ax = plt.subplots(figsize=(7.5, 3.6))
+ax.plot(m, centro, color="#b7c0c4", lw=2)
+ax.plot(m, norte, color="#0a736e", lw=3)
+ax.text(5.1, norte[-1], "Norte", color="#0a736e", weight="bold", va="center")
+ax.text(5.1, centro[-1], "Centro", color="#7d888d", va="center")
+ax.annotate("Nuevo protocolo", xy=(2, 3), xytext=(1.6, .6), arrowprops=dict(arrowstyle="-", color="#7d888d"))
+ax.set_ylim(0); ax.set_yticks([0, 4, 8])
+ax.spines[["top", "right", "left"]].set_visible(False)
+ax.set_title("Norte bajó sus complicaciones desde el protocolo de marzo", loc="left", weight="bold")
+plt.show()
+```
+
+#### El guion de una presentación con datos
+1. **Situación**: "Atendemos 40 sesiones al mes en Norte".
+2. **Problema**: "Casi 1 de cada 5 termina con complicación".
+3. **Hallazgo**: "La mitad ocurre en un solo modelo de máquina".
+4. **Propuesta**: "Revisar esas dos máquinas este mes".
+5. **Qué necesito de ti**: "Aprobar la revisión hoy".
+
+La mayoría se queda en el 3. El trabajo del analista llega hasta el 5.
+
+### Errores comunes
+- **Mostrar todo lo que hiciste.** Al público le importa la conclusión, no tus 40 gráficos.
+- **Paleta de arcoíris.** Los colores deben significar algo.
+- **Títulos que son nombres de columna.** Escribe la frase que dirías en voz alta.
+- **Concluir más de lo que muestra el dato.** "Bajó desde el protocolo" es un hecho; "bajó **por** el protocolo" hay que probarlo.
+
 ### Ejercicios
 
 **Ejercicio.** Mejora estos títulos: (a) "Ventas 2026"; (b) "Distribución de edad de pacientes"; (c) "Tiempo de espera por sede".
@@ -3212,6 +5847,10 @@ plt.tight_layout(); plt.show()
 **Ejercicio.** Completa la frase *"Quiero que... haga... porque..."* para un tablero de tu unidad renal dirigido a la gerencia.
 
 **Solución.** Ejemplo: *"Quiero que la gerente apruebe cambiar las máquinas HD-100 porque tienen el doble de complicaciones que las demás"*. (En los datos de práctica: 18 de 84 contra 9 de 80.)
+
+**Ejercicio.** Escribe el guion de 5 puntos para este dato: *"El 30% de los pacientes nuevos falta a su primera cita; el de los antiguos, 8%"*.
+
+**Solución.** Una posible: (1) Recibimos 50 pacientes nuevos al mes. (2) 15 no llegan a la primera cita, y ese cupo se pierde. (3) Faltan casi 4 veces más que los antiguos. (4) Llamarlos dos días antes, solo a los nuevos: son 50 llamadas al mes. (5) Necesito que una persona de admisiones dedique una hora por semana durante dos meses para probarlo.
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia los colores: pinta todo igual y mira cómo se pierde el mensaje.
@@ -3271,6 +5910,43 @@ ANTES                 DESPUÉS
                       └───────────────────────────┘
 ```
 
+### Más a fondo
+#### Cuántos visuales caben
+La memoria de trabajo maneja alrededor de 4 cosas a la vez. Para una pantalla: **3 a 5 tarjetas y 3 a 4 gráficos**. Si necesitas más, parte en páginas por pregunta: *Resumen*, *Por sede*, *Detalle de complicaciones*.
+
+#### El recorrido del ojo
+En español leemos en **Z o en F**: arriba a la izquierda, a la derecha, y bajamos. Por eso:
+- Arriba izquierda: la conclusión y el indicador principal.
+- Arriba derecha: filtros o fecha de actualización.
+- Centro: el gráfico que la sostiene.
+- Abajo: el detalle, para quien quiera más.
+
+Alinea todo a una cuadrícula y deja espacio en blanco. El espacio agrupa: lo que está cerca se lee junto.
+
+#### Consistencia, la lista completa
+- Norte tiene **el mismo color** en todas las páginas.
+- Mismos decimales y misma unidad para el mismo indicador.
+- Mismo nombre: o "Complicaciones" o "Eventos", no los dos.
+- Mismos filtros en el mismo lugar.
+- Fechas en un solo formato.
+
+#### Filtros: expuestos, fijos u ocultos
+| Tipo | Ejemplo | Dónde |
+|---|---|---|
+| Lo cambia siempre | mes, sede | segmentador visible |
+| Lo cambia a veces | modelo de máquina | panel de filtros |
+| No debe cambiar | excluir pruebas y cancelados | filtro fijo y bloqueado, con una nota visible |
+
+Un filtro fijo sin avisar es peligroso: el usuario cree que ve todo. Escríbelo: *"No incluye sesiones canceladas"*.
+
+#### Por qué es lento y qué hacer
+Cada visual es una consulta. Con el **analizador de rendimiento** ves cuál tarda. Causas típicas: tablas con miles de filas y 15 columnas, medidas con `FILTER` sobre tablas completas, relaciones en ambas direcciones, segmentadores con miles de valores.
+
+### Errores comunes
+- **Criticar solo la estética.** "Está feo" no ayuda. Di qué decisión se dificulta.
+- **Rediseñar sin preguntar quién lo usa.** Quizá esa tabla fea es la que copian cada lunes.
+- **Cambiar todo a la vez.** Muestra el antes y el después de una página primero.
+
 ### Ejercicios
 
 **Ejercicio.** Critica este tablero: 12 visuales, fondo oscuro con degradado, tres tortas, cada sede cambia de color en cada gráfico y el título es "Dashboard". Da 3 mejoras con la fórmula.
@@ -3283,6 +5959,10 @@ ANTES                 DESPUÉS
 **Ejercicio.** ¿Qué filtros dejarías visibles en un tablero para gerencia y cuáles no?
 
 **Solución.** Visibles: periodo y sede. Los demás los fijaría o los pasaría a la página de detalle. Cada filtro es una oportunidad de confundirse.
+
+**Ejercicio.** Tu tablero tiene 14 visuales y todos "son necesarios" según los usuarios. ¿Cómo decides?
+
+**Solución.** Pide que digan **qué decisión** toman con cada uno y cada cuánto. Los que no cambian ninguna decisión van a una página de detalle. Power BI además muestra métricas de uso en el Servicio: qué páginas se abren de verdad. Se discute con datos, no con gustos.
 
 ### Pasos de hoy
 - [ ] Busca 2 tableros públicos en la galería de Power BI y evalúalos con la lista.
@@ -3329,6 +6009,26 @@ Plantilla para el README o LinkedIn:
 
 Usa solo números que sean verdad. Si no mediste el tiempo, no lo inventes.
 
+### Más a fondo
+#### Medir la mejora de verdad
+Antes de tocar nada, anota: minutos que toma actualizarlo, número de pasos manuales, errores del último trimestre, cuántas personas lo abren. Después del cambio, mide lo mismo. *"De 55 minutos a 3"* es una frase que recuerdan en una entrevista. Si es un ejercicio, mide tu propio tiempo haciendo el proceso a mano una vez.
+
+#### La imagen del antes y después
+Dos capturas del mismo tamaño, una junto a la otra, con 2 o 3 flechas que señalen los cambios y una frase corta en cada una. Nada más. Ancho de 1.200 píxeles para LinkedIn.
+
+#### Preguntas que te harán sobre este caso
+- ¿Por qué elegiste esos 3 indicadores y no otros?
+- ¿Cómo comprobaste que los números siguen siendo correctos?
+- ¿Qué pasa si el archivo de un mes llega con otra columna?
+- ¿Qué harías con más tiempo?
+
+Escribe tus respuestas en dos líneas cada una. Es media entrevista preparada.
+
+### Errores comunes
+- **Mostrar datos reales de la clínica en la captura.** Usa los simulados o tapa todo lo identificable.
+- **Inventar un ahorro.** Si no lo mediste, di "de varios pasos manuales a un clic".
+- **Olvidar contar qué conservaste.** Saber qué **no** cambiar también es criterio.
+
 ### Pasos de hoy
 - [ ] Toma un reporte o gráfico viejo tuyo. Si es del trabajo, usa **datos inventados**: nunca datos reales de pacientes.
 - [ ] Rehazlo con Power Query y los principios de la semana.
@@ -3346,6 +6046,82 @@ Usa solo números que sean verdad. Si no mediste el tiempo, no lo inventes.
 
 - **¿Puedes usar datos reales de pacientes en tu portafolio?**
   No. Datos inventados o públicos.
+
+
+## Examen de la semana 7
+
+1. Copias `=B2*$D$1` hacia abajo. ¿Qué pasa con cada referencia?
+   - a) Las dos quedan fijas
+   - b) Da error
+   - c) Las dos cambian
+   - d) B cambia de fila y D1 queda fija
+
+2. `BUSCARX` no encuentra un código que sí ves en la tabla. ¿Causa más probable?
+   - a) La tabla debe estar ordenada
+   - b) Falta el argumento FALSO
+   - c) BUSCARX solo busca hacia la derecha
+   - d) Uno está como texto y el otro como número, o hay un espacio
+
+3. ¿Qué función trae todas las filas de una sede y se actualiza sola?
+   - a) `CONTAR.SI`
+   - b) `SI.CONJUNTO`
+   - c) `BUSCARV`
+   - d) `FILTRAR`
+
+4. Un campo calculado `=cantidad*precio` da un total muy alto. ¿Por qué?
+   - a) Hay filas ocultas
+   - b) El precio está en otra moneda
+   - c) Excel suma cada columna y luego multiplica los totales
+   - d) Faltó actualizar
+
+5. ¿Qué necesitas para usar *Recuento distinto* en una tabla dinámica?
+   - a) Ordenar la tabla
+   - b) Quitar los duplicados antes
+   - c) Agregar los datos al modelo de datos
+   - d) Una macro
+
+6. ¿Dónde cambias los pasos para que se apliquen a todos los archivos de la carpeta?
+   - a) En la consulta final
+   - b) En el parámetro
+   - c) En la consulta de ejemplo
+   - d) En cada archivo
+
+7. ¿Qué es *chartjunk*?
+   - a) Una leyenda mal ubicada
+   - b) Adornos que no aportan información
+   - c) Datos faltantes en un gráfico
+   - d) Un gráfico con muchos datos
+
+8. ¿Cuál es el mejor título?
+   - a) Las complicaciones en Norte bajaron de 7 a 2 desde enero
+   - b) Análisis de complicaciones 2026
+   - c) Gráfico 3
+   - d) Complicaciones por mes y sede
+
+9. El tablero excluye las sesiones canceladas. ¿Qué haces?
+   - a) Poner un segmentador para que lo decidan
+   - b) Incluirlas para evitar preguntas
+   - c) No decir nada, es un detalle técnico
+   - d) Dejar el filtro fijo y decirlo en una nota visible
+
+10. ¿Dónde va el indicador más importante?
+   - a) En la segunda página
+   - b) Arriba a la izquierda
+   - c) Abajo a la derecha
+   - d) En el centro
+
+**Respuestas**
+
+- 1d: Los signos `$` fijan la columna y la fila.
+- 2d: Se corrige con `VALOR`, `TEXTO` o `ESPACIOS`.
+- 3d: Es una matriz dinámica: el resultado se desborda en varias celdas.
+- 4c: Agrega la columna en los datos o usa `SUMX` en Power Pivot.
+- 5c: Esa opción solo aparece con el modelo de datos activo.
+- 6c: La función se genera a partir de la consulta de ejemplo.
+- 7b: 3D, sombras, degradados y rejillas densas son los más comunes.
+- 8a: Dice la conclusión, con cifra y comparación.
+- 9d: Un filtro escondido hace que la gente saque conclusiones equivocadas.
+- 10b: Es donde empieza la lectura en español.
 
 
 # Semana 8: Proyecto integrador de BI
@@ -3396,6 +6172,91 @@ df["ciudad"] = (df["ciudad"].str.strip().str.lower()
 print(df["ciudad"].value_counts().to_dict())
 ```
 La edad 580 es un error de digitación (seguramente 58), no un caso raro. Decidir eso requiere criterio, no código.
+
+### Más a fondo
+#### Dos formas de encontrar valores extremos
+**Rango intercuartílico (IQR)**: la caja del diagrama de cajas. Se marcan los que están por debajo de Q1 - 1.5 × IQR o por encima de Q3 + 1.5 × IQR. No se deja engañar por los propios extremos.
+
+**z-score**: cuántas desviaciones estándar se aleja de la media. Se marcan los mayores a 3. Solo sirve con datos parecidos a una campana y con bastantes filas.
+
+```python
+import pandas as pd, numpy as np
+edad = pd.Series([64, 71, 58, 66, 62, 70, 59, 580, 61, 68])
+q1, q3 = edad.quantile([.25, .75]); iqr = q3 - q1
+print("Por IQR:", edad[(edad < q1 - 1.5*iqr) | (edad > q3 + 1.5*iqr)].tolist())
+z = (edad - edad.mean()) / edad.std()
+print("Por z-score mayor a 3:", edad[z.abs() > 3].tolist(), " (z máximo:", round(z.max(), 2), ")")
+```
+El z-score no lo ve: el 580 infló tanto la desviación que él mismo parece normal. Por eso, para limpiar, empieza por IQR y por **límites lógicos** (una edad va de 0 a 120).
+
+#### Extremo no significa error
+- **Imposible** (edad 580): corrige si puedes comprobar (¿58.0?), o déjalo nulo.
+- **Raro pero posible** (102 años): se queda.
+- **Real e influyente** (un paciente con costo 50 veces mayor): se queda, y reportas con mediana o haces el análisis con y sin él.
+
+Nunca quites un dato solo porque afea el gráfico.
+
+#### Imputar por grupo
+Rellenar el peso faltante con la mediana **general** mezcla hombres y mujeres. Mejor la del grupo:
+```python
+df["peso"] = df["peso"].fillna(df.groupby("sexo")["peso"].transform("median"))
+```
+Guarda antes una columna `peso_faltaba`. Si más del 40% de una columna está vacío, considera no usarla y decirlo.
+
+#### Duplicados exactos y parciales
+`df.duplicated()` encuentra filas idénticas. Las parciales son más difíciles: misma persona y fecha, con el nombre escrito distinto. Se buscan por la clave: `df[df.duplicated(["paciente_id", "fecha"], keep=False)]`, y miras **por qué** se repiten antes de borrar.
+
+#### Texto con tildes y mayúsculas
+```python
+import pandas as pd, unicodedata
+def clave(t):
+    t = unicodedata.normalize("NFD", str(t).strip().lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+c = pd.Series(["Montería", " monteria", "MONTERIA ", "Cereté", "cerete"])
+print(c.map(clave).value_counts())
+```
+
+#### El registro de decisiones
+| Paso | Filas antes | Filas después | Por qué |
+|---|---|---|---|
+| Quitar duplicados exactos | 5.210 | 5.198 | 12 filas idénticas |
+| Edad fuera de 0 a 120, a nulo | 5.198 | 5.198 | 3 valores imposibles |
+
+Va en el README. Es la parte que convence a un evaluador técnico.
+
+### Errores comunes
+- **Rellenar todo con 0.** Un costo de 0 no es lo mismo que un costo desconocido.
+- **Imputar antes de mirar por qué faltan.** Si faltan solo en una sede, hay un problema de registro.
+- **Modificar el archivo original.** Guarda `datos_crudos.csv` intacto y escribe otro.
+- **Fechas mezcladas** `03/04/2026` y `2026-04-03`. Usa `pd.to_datetime(..., format=...)` y `errors="coerce"`, y cuenta cuántas quedaron en NaT.
+
+### Ejercicios
+
+**Ejercicio.** Escribe `limites_iqr(s)`: recibe una Serie de pandas (puede tener nulos) y devuelve una tupla `(bajo, alto)` con los límites de 1.5 × IQR.
+
+**Solución.** 
+```python
+import pandas as pd
+
+def limites_iqr(s):
+    q1, q3 = s.quantile(.25), s.quantile(.75)     # quantile ignora los nulos
+    iqr = q3 - q1
+    return (q1 - 1.5 * iqr, q3 + 1.5 * iqr)
+```
+
+**Ejercicio.** Escribe `limpiar(df)` para una tabla con `ciudad` y `edad`: (1) `ciudad` sin espacios en los extremos y con la primera letra en mayúscula; (2) edades fuera de 0 a 120 pasan a nulo; (3) nueva columna `edad_faltaba` (True o False, después del paso 2); (4) quita filas idénticas. No modifiques la tabla original.
+
+**Solución.** 
+```python
+import pandas as pd
+
+def limpiar(df):
+    d = df.copy()
+    d["ciudad"] = d["ciudad"].str.strip().str.capitalize()
+    d["edad"] = d["edad"].where(d["edad"].between(0, 120))
+    d["edad_faltaba"] = d["edad"].isna()
+    return d.drop_duplicates()
+```
 
 ### Pasos de hoy
 - [ ] Escribe tu pregunta en una frase. Muéstrala a alguien: ¿le interesaría la respuesta?
@@ -3455,6 +6316,63 @@ SELECT COUNT(*) AS filas, MIN(fecha) AS desde, MAX(fecha) AS hasta,
 FROM sesiones;
 ```
 
+### Más a fondo
+#### Perfil completo de una tabla, en una consulta
+```sql
+SELECT 'ktv' AS columna, COUNT(*) AS filas, COUNT(ktv) AS con_dato,
+       COUNT(*) - COUNT(ktv) AS vacios, COUNT(DISTINCT ktv) AS distintos,
+       MIN(ktv) AS minimo, ROUND(AVG(ktv), 2) AS promedio, MAX(ktv) AS maximo
+FROM sesiones
+UNION ALL
+SELECT 'costo', COUNT(*), COUNT(costo), COUNT(*) - COUNT(costo),
+       COUNT(DISTINCT costo), MIN(costo), ROUND(AVG(costo), 2), MAX(costo)
+FROM sesiones;
+```
+Con esto ves en 10 segundos si hay vacíos, valores imposibles y columnas que no varían.
+
+#### Un histograma con SQL
+```sql
+SELECT ROUND(ktv - 0.05, 1) AS desde, COUNT(*) AS n,
+       SUBSTR('########################################', 1, COUNT(*) / 2) AS barra
+FROM sesiones WHERE ktv IS NOT NULL
+GROUP BY desde ORDER BY desde;
+```
+
+#### Buscar lo imposible
+```sql
+SELECT 'peso sube en la sesión' AS prueba, COUNT(*) AS filas FROM sesiones WHERE peso_post > peso_pre
+UNION ALL SELECT 'fecha futura',     COUNT(*) FROM sesiones WHERE fecha > '2026-12-31'
+UNION ALL SELECT 'sesión antes del ingreso', COUNT(*) FROM sesiones s JOIN pacientes p ON p.id = s.paciente_id WHERE s.fecha < p.fecha_ingreso
+UNION ALL SELECT 'dos sesiones el mismo día', COUNT(*) FROM (SELECT 1 FROM sesiones GROUP BY paciente_id, fecha HAVING COUNT(*) > 1)
+UNION ALL SELECT 'sesión sin paciente', COUNT(*) FROM sesiones s LEFT JOIN pacientes p ON p.id = s.paciente_id WHERE p.id IS NULL;
+```
+Cada línea es una **regla de calidad**. Todas deberían dar 0. Si alguna no, ahí empieza tu primera investigación. Guarda esta consulta en tu repositorio: es fácil de explicar y muy valorada.
+
+#### De la sorpresa a la hipótesis
+Una hipótesis se escribe así: *"[grupo] tiene más [resultado] **porque** [motivo], y si es cierto, entonces [algo más que puedo comprobar]"*.
+
+Ejemplo: *"Norte tiene más complicaciones porque usa máquinas más viejas; si es cierto, **dentro** de Norte las máquinas viejas deben tener más que las nuevas"*. La segunda parte es la que separa el análisis de la opinión.
+
+### Errores comunes
+- **Pasar directo a los gráficos.** Primero las reglas de calidad.
+- **Porcentajes sobre grupos de 4 personas.** Muestra siempre el n al lado.
+- **Contar una correlación como hallazgo** sin buscar un confusor.
+- **Quedarte con el primer hallazgo.** Busca 6 o 7 y elige los 3 que llevan a una acción.
+
+### Ejercicios
+
+**Ejercicio.** Comprueba la hipótesis de arriba: por `modelo` de máquina y **solo en Norte**, muestra `modelo`, `n` sesiones y `pct` con complicación (1 decimal), de mayor a menor.
+
+**Solución.** 
+```sql
+SELECT m.modelo, COUNT(*) AS n,
+       ROUND(100.0 * COUNT(s.complicacion) / COUNT(*), 1) AS pct
+FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id
+WHERE m.sede = 'Norte'
+GROUP BY m.modelo
+ORDER BY pct DESC;
+```
+
 ### Pasos de hoy
 - [ ] Carga los datos en SQLite y haz la consulta de perfil.
 - [ ] Escribe 10 consultas siguiendo las 5 preguntas. Usa al menos un JOIN o CTE y una función de ventana.
@@ -3499,6 +6417,38 @@ Medida para validar que ninguna fila de hechos quedó sin dimensión:
 Sin Paciente = COUNTROWS(FILTER(sesiones, ISBLANK(RELATED(pacientes[id]))))
 ```
 Debe dar vacío. Si da un número, hay claves en los hechos que no existen en la dimensión.
+
+### Más a fondo
+#### De una tabla plana a una estrella, paso a paso
+Tu CSV de Kaggle tiene `fecha, sucursal, ciudad, producto, categoria, precio, cantidad`.
+1. En Power Query, **Referencia** de la consulta original (no *Duplicar*, así no lees el archivo dos veces). Llámala `Sucursales`.
+2. Deja `sucursal` y `ciudad`, *Quitar duplicados*. Agrega *Columna de índice* desde 1: es tu clave.
+3. Repite para `Productos` con `producto` y `categoria`.
+4. En la tabla principal, *Combinar* con cada dimensión para traer su índice y borra los textos.
+5. Crea `Calendario` y relaciona por fecha.
+
+Queda: `Ventas (fecha, id_sucursal, id_producto, precio, cantidad)` y tres dimensiones.
+
+#### Las medidas mínimas de cualquier proyecto
+```dax
+Total        = SUM(hechos[valor])
+Registros    = COUNTROWS(hechos)
+Promedio     = AVERAGE(hechos[valor])
+% del Total  = DIVIDE([Total], CALCULATE([Total], ALLSELECTED()))
+Mes Anterior = CALCULATE([Total], DATEADD(Calendario[Date], -1, MONTH))
+Variación %  = DIVIDE([Total] - [Mes Anterior], [Mes Anterior])
+```
+
+#### Prueba de humo del modelo
+Pon en una página vacía: una matriz con cada dimensión en filas y `[Registros]` en valores. Si en alguna dimensión **todas las filas muestran el mismo número**, esa relación no está funcionando. Es la prueba más rápida que existe.
+
+#### Tabla `_Medidas`
+*Especificar datos*, tabla vacía con ese nombre, mueves ahí las medidas y ocultas su única columna. El guion bajo la pone de primera en la lista.
+
+### Errores comunes
+- **Aceptar varios a varios** porque "así dejó de dar error". Hay repetidos en la dimensión.
+- **"(En blanco)" en un segmentador.** Hay hechos sin pareja en la dimensión.
+- **Validar solo el total general.** Valida también por una categoría y por un mes.
 
 ### Pasos de hoy
 - [ ] Construye el modelo y repasa la lista de verificación.
@@ -3550,6 +6500,34 @@ Boceto:
 │ Fuente, fecha de los datos y una limitación  │
 └──────────────────────────────────────────────┘
 ```
+
+### Más a fondo
+#### Elegir los indicadores con una pregunta
+Para cada candidato: *"Si este número cambia mañana, ¿alguien haría algo distinto?"*. Si no, no va arriba. Un buen conjunto tiene uno de **volumen** (sesiones), uno de **calidad** (% con complicación), uno de **resultado** (Kt/V promedio) y uno de **costo**.
+
+#### Un tema propio en 5 minutos
+*Vista, Temas, Personalizar tema actual*: un color principal, un gris, uno de alerta, y una sola fuente. Guárdalo como archivo JSON y súbelo al repositorio: queda consistente en todos tus proyectos.
+
+#### Detalles que lo hacen ver profesional
+- Todos los visuales alineados: *Formato, Alinear* y *Distribuir*.
+- Mismos bordes y mismo espacio entre cuadros.
+- Unidades en las tarjetas: "82,4 M COP", no "82435000".
+- Fecha de actualización visible.
+- Vista para celular: *Vista, Diseño móvil*. Casi nadie la hace.
+
+#### Guion de la prueba con una persona
+1. "Esto es un tablero sobre diálisis. Míralo 30 segundos". No expliques nada.
+2. "¿Cuál es el mensaje principal?"
+3. "¿Qué harías tú con esto?"
+4. "¿Qué no entendiste?"
+
+Anota las palabras exactas. Si dos personas tropiezan en lo mismo, cámbialo.
+
+### Errores comunes
+- **Defender el diseño durante la prueba.** Escucha y anota.
+- **Segmentadores que no afectan a todos los visuales** sin avisarlo.
+- **Un título para el tablero y ninguno en los gráficos.** Cada gráfico lleva su conclusión.
+- **Usar el rojo como color de marca.** El lector lo entiende como alarma.
 
 ### Pasos de hoy
 - [ ] Haz el boceto en papel.
@@ -3613,6 +6591,48 @@ Análisis de 244 sesiones (datos simulados) con SQL y Power BI.
 - No se ajustó por la gravedad de los pacientes.
 ```
 
+### Más a fondo
+#### La sección "Cómo lo hice", bien escrita
+Tres o cuatro líneas con números, no una lista de herramientas:
+> Partí de 5.210 registros. Quité 12 duplicados y marqué como faltantes 3 edades imposibles. Exploré los datos con SQL, armé un modelo estrella con 4 dimensiones y validé 3 totales contra la base antes de diseñar.
+
+#### Un diagrama vale la pena
+GitHub dibuja Mermaid solo:
+```mermaid
+flowchart LR
+  A[CSV crudo] --> B[Python: limpieza] --> C[(SQLite)]
+  C --> D[SQL: exploración]
+  C --> E[Power BI: modelo y tablero]
+```
+
+#### Diccionario de datos
+Una tabla con cada columna, qué significa, su unidad y sus valores posibles. Casi ningún portafolio junior lo tiene, y en salud es indispensable: ¿`peso_pre` está en kilos o en libras?
+
+#### Cómo escribir limitaciones que suman
+- **Datos**: "una sola institución, seis meses, datos simulados".
+- **Método**: "comparo porcentajes sin ajustar por gravedad del paciente".
+- **Conclusión**: "muestra asociación, no causa".
+- **Siguiente paso**: "con la antigüedad de cada paciente haría un modelo ajustado".
+
+#### Prueba final
+Ábrelo desde el celular. ¿La imagen carga? ¿Los enlaces funcionan? ¿Se entiende sin hacer clic en nada?
+
+#### La sección de metodología, en 6 líneas
+1. **Origen**: de dónde salieron los datos y en qué fecha los descargaste.
+2. **Contenido**: filas, columnas y qué representa cada fila.
+3. **Limpieza**: qué quitaste o corregiste, cuántas filas y por qué.
+4. **Definiciones**: cómo calculas cada indicador.
+5. **Límites**: qué no se puede concluir.
+6. **Herramientas** y versiones.
+
+Con eso, otra persona puede repetir tu trabajo o discutirlo con argumentos.
+
+### Errores comunes
+- **README de una línea.** El proyecto existe solo si se entiende.
+- **Capturas con texto ilegible.** Recorta la parte importante.
+- **Rutas de imagen de tu computador.** Usa rutas relativas: `img/tablero.png`.
+- **Lista de tecnologías sin contexto.** Di para qué usaste cada una.
+
 ### Pasos de hoy
 - [ ] Escribe el README con ese orden.
 - [ ] Inserta 2 o 3 capturas.
@@ -3657,6 +6677,35 @@ Hoy publicas. Un proyecto que nadie ve no cuenta.
 >
 > (Datos simulados, como ejercicio.) Como enfermero de diálisis, me interesa mucho cómo los datos pueden mejorar la atención. ¿Qué indicador mirarían ustedes primero?
 
+### Más a fondo
+#### Revisión de seguridad con comandos
+```bash
+git ls-files | head -50                              # ¿qué se va a publicar?
+git ls-files | xargs -d '\n' ls -lhS | head          # los archivos más pesados
+git grep -nEi "password|contraseña|api_key|secret"   # claves olvidadas
+git log --stat --oneline | head -40                  # ¿algo se subió antes y se borró?
+```
+Recuerda: lo que estuvo en un commit sigue en el historial aunque lo hayas borrado después.
+
+Un `.pbix` contiene **todos los datos importados**, no solo los del gráfico. Si los datos no se pueden publicar, sube solo capturas.
+
+#### Dejar el repositorio presentable
+- Descripción corta y temas (*topics*) en GitHub: `power-bi`, `sql`, `salud`.
+- Licencia para el código (MIT es la usual).
+- Fíjalo en tu perfil con *Customize your pins*: máximo 6.
+
+#### Tres primeras líneas para LinkedIn
+- Con pregunta: *"¿Por qué una sede tiene casi el doble de complicaciones que otra?"*
+- Con dato: *"La mitad de los casos venía de un solo modelo de máquina"*.
+- Con aprendizaje: *"Mi primera conclusión estaba mal. Esto me hizo cambiarla"*.
+
+LinkedIn corta el texto después de unas 3 líneas: lo importante va antes del *ver más*. Pon el enlace al final o en el primer comentario.
+
+### Errores comunes
+- **Publicar y no volver.** Responde los comentarios el primer día.
+- **20 etiquetas.** Con 3 a 5 basta.
+- **Decir "dashboard de Power BI" en la primera línea.** A la gente le interesa el problema, no la herramienta.
+
 ### Pasos de hoy
 - [ ] Haz la revisión de seguridad y sube el proyecto a GitHub.
 - [ ] Agrega la tarjeta a tu portafolio web.
@@ -3674,6 +6723,75 @@ Hoy publicas. Un proyecto que nadie ve no cuenta.
 
 - **¿Cómo debe empezar una publicación de LinkedIn sobre un proyecto?**
   Con el hallazgo.
+
+
+## Examen de la semana 8
+
+1. Edades: 60, 62, 65, 61, 640. ¿Por qué el z-score puede no detectar el 640?
+   - a) Porque el z-score solo sirve para texto
+   - b) Porque 640 es una edad válida
+   - c) Porque faltan datos
+   - d) El valor extremo infla la media y la desviación con que se mide
+
+2. Falta el resultado de un examen que solo se pide a pacientes graves. ¿Qué haces?
+   - a) Rellenar con 0
+   - b) Rellenar con el promedio
+   - c) Borrar esas filas
+   - d) Crear una columna que indique que no se tomó
+
+3. Un paciente tiene un costo real 40 veces mayor que el resto. ¿Qué haces?
+   - a) Convertirlo en nulo
+   - b) Dejarlo y reportar con la mediana, o con y sin él
+   - c) Borrarlo
+   - d) Cambiarlo por el promedio
+
+4. ¿Qué diferencia hay entre `COUNT(*)` y `COUNT(ktv)` en un perfil de datos?
+   - a) Ninguna
+   - b) COUNT(*) ignora duplicados
+   - c) COUNT(ktv) cuenta los distintos
+   - d) La resta de los dos da los valores vacíos de ktv
+
+5. ¿Cuál es un hallazgo y no una descripción?
+   - a) El 51% de las sesiones fue en Norte
+   - b) El Kt/V va de 1.0 a 1.8
+   - c) Hay 244 sesiones
+   - d) Las máquinas de más de 8 años tienen el doble de complicaciones
+
+6. En una matriz, todas las sedes muestran el mismo número de sesiones. ¿Qué pasa?
+   - a) Las sedes trabajan igual
+   - b) Falta el calendario
+   - c) La relación entre sedes y sesiones no existe o no filtra
+   - d) La medida está en porcentaje
+
+7. ¿Cuál es la mejor pregunta para decidir si un indicador va arriba?
+   - a) ¿Se ve bonito?
+   - b) Si cambia, ¿alguien haría algo distinto?
+   - c) ¿Lo tienen otros tableros?
+   - d) ¿Es fácil de calcular?
+
+8. ¿Qué va primero en el README?
+   - a) Cómo instalar
+   - b) La licencia
+   - c) La pregunta y los hallazgos
+   - d) Las tecnologías usadas
+
+9. Vas a subir un `.pbix`. ¿Qué debes recordar?
+   - a) GitHub lo convierte en página web
+   - b) Contiene todos los datos importados, no solo lo que se ve
+   - c) No se puede subir a GitHub
+   - d) Solo guarda el diseño
+
+**Respuestas**
+
+- 1d: Con pocas filas, un extremo grande se esconde a sí mismo. Usa IQR o límites lógicos.
+- 2d: Que falte ya es información: el paciente probablemente no era grave.
+- 3b: Raro no es lo mismo que erróneo.
+- 4d: Es la forma más rápida de medir vacíos por columna.
+- 5d: Tiene comparación y sugiere una acción.
+- 6c: El filtro no llega a la tabla de hechos y cada fila muestra el total.
+- 7b: Un indicador que no cambia decisiones es decoración.
+- 8c: Quien contrata mira unos 20 segundos.
+- 9b: Si los datos son sensibles, sube solo capturas.
 
 
 # Semana 9: AWS: fundamentos de nube
@@ -3713,6 +6831,56 @@ Caja con ingredientes→ PaaS  (solo cocinas)
 Restaurante          → SaaS  (solo comes)
 ```
 
+### Más a fondo
+#### Las seis ventajas que el examen repite
+1. Cambias gasto fijo (comprar servidores) por gasto variable (pagar lo que usas).
+2. Aprovechas los precios de un comprador gigante.
+3. Dejas de adivinar cuánta capacidad necesitas.
+4. Ganas velocidad: un servidor en minutos, no en semanas.
+5. Dejas de mantener centros de datos.
+6. Llegas a todo el mundo en minutos.
+
+En el examen verás **CapEx** (comprar equipo por adelantado) y **OpEx** (pagar por mes). La nube pasa de lo primero a lo segundo.
+
+#### Cuatro palabras que parecen iguales
+| Término | Significa | Ejemplo |
+|---|---|---|
+| Alta disponibilidad | sigue funcionando casi siempre, quizá con una pausa corta | dos servidores en zonas distintas |
+| Tolerancia a fallos | no se nota la falla | tres copias activas a la vez |
+| Elasticidad | crece y se encoge solo según la demanda | Auto Scaling |
+| Escalabilidad | puede crecer | pasar a un servidor más grande |
+
+#### Tres formas de usar la nube
+- **Pública**: todo en AWS.
+- **Híbrida**: parte en la clínica y parte en AWS, conectadas. Muy común en hospitales.
+- **Local** (*on-premises*): todo en tu edificio.
+
+#### Responsabilidad compartida, por servicio
+Mientras más administrado, menos te toca a ti:
+
+| Tarea | EC2 | RDS | Lambda | S3 |
+|---|---|---|---|---|
+| Edificio, luz, equipos | AWS | AWS | AWS | AWS |
+| Parchar el sistema operativo | **tú** | AWS | AWS | AWS |
+| Parchar el motor de base de datos | **tú** | AWS | no aplica | no aplica |
+| Quién puede entrar (IAM) | **tú** | **tú** | **tú** | **tú** |
+| Tus datos y su cifrado | **tú** | **tú** | **tú** | **tú** |
+
+Las dos últimas filas son siempre tuyas. Con recordar eso respondes la mitad de las preguntas de este tema.
+
+#### Capa gratuita hoy
+Las cuentas nuevas reciben **créditos** (100 USD al registrarse y hasta 100 más por completar tareas) y un plan gratuito que dura hasta 6 meses o hasta agotar los créditos. Las cuentas abiertas antes de julio de 2025 conservan el esquema viejo de 12 meses. Además hay servicios siempre gratis hasta un límite, como un millón de llamadas a Lambda por mes. Confirma las condiciones en la página de AWS antes de registrarte: cambian.
+
+#### Más allá de las regiones
+- **Ubicaciones de borde** (*edge*): cientos de puntos que guardan copias cerca del usuario. Las usa CloudFront.
+- **Zonas locales**: una extensión de una región en otra ciudad, para baja latencia.
+
+### Errores comunes
+- **"La nube siempre es más barata".** Un servidor encendido 24 horas todo el año puede costar más que uno propio.
+- **Confundir región con zona.** Una región tiene al menos 3 zonas.
+- **Creer que AWS protege tus datos mal configurados.** Esa parte es tuya.
+- **Dejar todo en una sola zona** y llamarlo alta disponibilidad.
+
 ### Ejercicios
 
 **Ejercicio.** Clasifica: Google Drive, una máquina virtual con Ubuntu, una base PostgreSQL administrada.
@@ -3726,6 +6894,14 @@ Restaurante          → SaaS  (solo comes)
 **Ejercicio.** Una clínica colombiana quiere guardar historias clínicas en la nube. ¿Qué preguntas haces antes de elegir la región?
 
 **Solución.** ¿La ley permite sacar los datos del país y en qué condiciones? ¿Los pacientes autorizaron? ¿Qué región da menor demora y costo? ¿Está cifrado y quién tiene acceso?
+
+**Ejercicio.** ¿Quién es responsable? (a) cambiar un disco dañado; (b) actualizar Ubuntu en tu EC2; (c) actualizar PostgreSQL en RDS; (d) activar MFA para tus usuarios.
+
+**Solución.** (a) AWS. (b) Tú. (c) AWS, en la ventana de mantenimiento que elijas. (d) Tú.
+
+**Ejercicio.** Una web recibe 10 veces más visitas los lunes. ¿Qué característica de la nube la ayuda y qué evita?
+
+**Solución.** **Elasticidad**: agrega servidores el lunes y los quita después. Evita pagar toda la semana por la capacidad del lunes, y evita caerse ese día.
 
 ### Pasos de hoy
 - [ ] Haz los módulos de introducción de Cloud Practitioner Essentials en español.
@@ -3790,6 +6966,55 @@ Política: puede leer un bucket específico y nada más.
 ```
 Se lee: *permitir* (Effect) *leer y listar* (Action) *en este bucket y su contenido* (Resource). Van dos líneas porque listar es una acción sobre el bucket y leer es sobre los objetos.
 
+### Más a fondo
+#### Leer una política como una frase
+*"[Efecto] a [quién] hacer [acción] sobre [recurso], si [condición]"*. En una política pegada a un usuario, el "quién" no aparece: es ese usuario.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "LeerProyecto",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::mi-proyecto", "arn:aws:s3:::mi-proyecto/*"] },
+    { "Sid": "ProtegeCrudos",
+      "Effect": "Deny",
+      "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::mi-proyecto/raw/*" }
+  ]
+}
+```
+¿Por qué dos recursos? `ListBucket` actúa sobre **el bucket** y `GetObject` sobre **los objetos** (`/*`). Si pones solo uno, la mitad falla. Es el error número uno al escribir políticas de S3.
+
+#### El orden de decisión
+1. ¿Hay algún `Deny`? No pasa. Fin.
+2. ¿Hay algún `Allow`? Pasa.
+3. ¿Nada? No pasa.
+
+#### Dos tipos de políticas
+- **De identidad**: pegada a un usuario, grupo o rol. "Ana puede leer X".
+- **De recurso**: pegada al recurso. "Este bucket deja entrar a la cuenta 1234". Aquí sí aparece `Principal`.
+
+#### Roles: el pase temporal
+Un rol tiene dos partes: **quién** puede asumirlo (relación de confianza) y **qué** puede hacer. Cuando una instancia EC2 usa un rol, AWS le entrega credenciales que vencen solas en unas horas y se renuevan. No hay ninguna clave que robar en tu código.
+
+#### IAM Identity Center
+Para personas, AWS hoy recomienda **IAM Identity Center**: entran con su cuenta de la empresa y reciben permisos temporales. Los usuarios IAM con claves permanentes quedan para casos puntuales. Para tu cuenta de práctica, un usuario administrador con MFA está bien.
+
+#### Qué hacer el primer día con tu cuenta
+1. MFA en la cuenta raíz.
+2. **No** crear claves de acceso para la raíz.
+3. Crear un usuario administrador, con MFA, y usar ese.
+4. Alerta de presupuesto de 5 USD.
+5. Cerrar la sesión raíz y no volver, salvo para cambiar datos de pago o cerrar la cuenta.
+
+### Errores comunes
+- **`"Resource": "arn:aws:s3:::mi-proyecto"` sin `/*`.** Puedes listar pero no abrir archivos.
+- **Dar `AdministratorAccess` "mientras tanto".** El mientras tanto dura años.
+- **Compartir un usuario entre dos personas.** Se pierde quién hizo qué.
+- **Clave subida a GitHub.** Hay robots que la encuentran en minutos. **Desactívala primero**; limpiar el historial va después.
+
 ### Ejercicios
 
 **Ejercicio.** Un usuario tiene una política que permite borrar en S3 y otra que lo niega. ¿Puede borrar?
@@ -3803,6 +7028,14 @@ Se lee: *permitir* (Effect) *leer y listar* (Action) *en este bucket y su conten
 **Ejercicio.** ¿Qué problema tiene una política con `"Action": "*"` y `"Resource": "*"`?
 
 **Solución.** Da permiso para todo sobre todo. Si roban esa credencial, pierdes la cuenta completa. Rompe el menor privilegio.
+
+**Ejercicio.** Escribe la frase que corresponde a esta declaración: `Effect: Allow, Action: s3:PutObject, Resource: arn:aws:s3:::labs/entrada/*`.
+
+**Solución.** "Permite **subir** archivos a la carpeta `entrada/` del bucket `labs`". No permite leerlos, listarlos ni borrarlos. Es ideal para un equipo que solo entrega resultados.
+
+**Ejercicio.** Una instancia EC2 con un rol correcto recibe *AccessDenied* al leer un bucket. La política permite `s3:GetObject` sobre `arn:aws:s3:::datos`. ¿Qué falta?
+
+**Solución.** El `/*`: la acción es sobre objetos, así que el recurso debe ser `arn:aws:s3:::datos/*`. Si aun así falla, revisa si la política del bucket tiene un `Deny`.
 
 ### Pasos de hoy
 - [ ] Estudia el tema de seguridad e identidad del curso.
@@ -3865,6 +7098,57 @@ aws s3 ls s3://mi-proyecto-genomica-2026/ --recursive --human-readable
 ```
 `sync` sube solo lo nuevo o modificado: ideal para no repetir cargas de gigas.
 
+### Más a fondo
+#### Todas las clases y cuándo conviene cada una
+| Clase | Acceso | Mínimo de días | Úsala para |
+|---|---|---|---|
+| Standard | inmediato | ninguno | datos activos |
+| Intelligent-Tiering | inmediato | ninguno | no sabes cuánto se usarán: AWS los mueve |
+| Standard-IA | inmediato, pagas por leer | 30 | respaldos que a veces consultas |
+| One Zone-IA | inmediato, una sola zona | 30 | copias que puedes volver a crear |
+| Glacier Instant | inmediato, leer es caro | 90 | archivo que se consulta un par de veces al año |
+| Glacier Flexible | minutos a horas | 90 | archivo |
+| Glacier Deep Archive | unas 12 horas | 180 | cumplimiento legal, casi nunca |
+
+El **mínimo de días** importa: si borras a los 10 días algo que está en IA, pagas 30.
+
+#### Una regla de ciclo de vida real
+```json
+{ "Rules": [{
+  "ID": "fastq-a-archivo", "Status": "Enabled",
+  "Filter": { "Prefix": "raw/" },
+  "Transitions": [
+    { "Days": 90,  "StorageClass": "GLACIER_IR" },
+    { "Days": 365, "StorageClass": "DEEP_ARCHIVE" }],
+  "NoncurrentVersionExpiration": { "NoncurrentDays": 30 },
+  "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+}]}
+```
+Las dos últimas líneas ahorran dinero que nadie ve: versiones viejas y subidas que quedaron a medias.
+
+#### Quién puede entrar: política del bucket y ACL
+La **política del bucket** es un JSON pegado al bucket. Las **ACL** son el sistema antiguo, objeto por objeto: vienen desactivadas y AWS recomienda dejarlas así. Para compartir **un** archivo sin abrir nada, usa una **URL prefirmada**, que vence sola:
+
+```bash
+aws s3 presign s3://mi-proyecto/results/informe.pdf --expires-in 3600
+```
+
+#### Cifrado
+- **En reposo**: viene activo (SSE-S3). Con **SSE-KMS** controlas la clave y queda registro de quién la usó: es lo habitual en datos clínicos.
+- **En tránsito**: HTTPS. Una política puede rechazar todo lo que no lo use (`aws:SecureTransport`).
+
+#### Archivos grandes
+Desde 5 GB la subida **debe** ir por partes (*multipart*), y conviene desde unos 100 MB. `aws s3 cp` lo hace solo. Si se corta, `aws s3 sync` retoma sin volver a subir lo completo.
+
+#### Durabilidad y disponibilidad
+**Durabilidad** (no perder el archivo): 99.999999999%, once nueves. **Disponibilidad** (poder abrirlo ahora): 99.99% en Standard. El examen las confunde a propósito.
+
+### Errores comunes
+- **Nombre del bucket con mayúsculas o guion bajo.** No se permite: solo minúsculas, números y guiones.
+- **Pasar millones de archivos pequeños a Glacier.** Cada uno paga un cobro por el cambio. Júntalos antes en un `.tar`.
+- **Dejar el versionado activo sin regla de limpieza.** Pagas todas las versiones para siempre.
+- **`aws s3 sync` con `--delete`** sin mirar. Borra en el destino lo que no está en el origen. Prueba antes con `--dryrun`.
+
 ### Ejercicios
 
 **Ejercicio.** Tienes 2 TB de FASTQ ya analizados. Por norma se guardan 5 años, pero casi nunca se abren. ¿Qué clase?
@@ -3878,6 +7162,14 @@ aws s3 ls s3://mi-proyecto-genomica-2026/ --recursive --human-readable
 **Ejercicio.** ¿Por qué `aws s3 cp` puede costarte dinero al **bajar** archivos y no al subirlos?
 
 **Solución.** AWS cobra la salida de datos hacia internet, no la entrada. Bajar terabytes a tu computador puede costar más que guardarlos.
+
+**Ejercicio.** Guardas 500 GB en Standard (0.023 USD por GB al mes). ¿Cuánto pagas al mes? ¿Y en Deep Archive (0.00099)?
+
+**Solución.** Standard: 500 × 0.023 = **11.50 USD**. Deep Archive: 500 × 0.00099 = **0.50 USD**. La diferencia es enorme, pero recuperar tarda horas y tiene costo.
+
+**Ejercicio.** Debes enviarle un archivo de resultados a una investigadora externa, una sola vez. ¿Cómo lo haces sin abrir el bucket?
+
+**Solución.** Con una URL prefirmada que venza en unas horas. El bucket sigue privado y no hay que crearle un usuario.
 
 ### Pasos de hoy
 - [ ] Estudia el módulo de almacenamiento del curso.
@@ -3939,6 +7231,51 @@ ssh -i mi-llave.pem ubuntu@IP_DE_LA_INSTANCIA
 ```
 Grupo de seguridad correcto para SSH: puerto **22**, origen **Mi IP**. Si pones `0.0.0.0/0`, todo internet puede intentar entrar.
 
+### Más a fondo
+#### Leer el nombre de una instancia
+`r6i.2xlarge`: **r** familia (memoria), **6** generación, **i** procesador Intel (**g** es Graviton de Amazon, **a** es AMD), **2xlarge** tamaño. Cada tamaño duplica al anterior: `xlarge` tiene 4 CPU, `2xlarge` 8, `4xlarge` 16.
+
+| Tarea | Necesita | Tipo razonable |
+|---|---|---|
+| Aprender, web pequeña | poco | `t3.micro` |
+| Alinear con STAR (humano) | 32 GB o más | `r6i.2xlarge` (64 GB) |
+| Salmon | 8 GB | `c6i.2xlarge` (16 GB) |
+| Llamado de variantes | mucha CPU | `c6i.4xlarge` |
+| Entrenar una red | GPU | `g5.xlarge` |
+
+Cuidado: las que llevan **g** en el procesador son ARM. Muchas herramientas de bioinformática solo vienen compiladas para x86 y no arrancan ahí.
+
+#### Los discos
+- **EBS**: disco de red que sobrevive al apagado. Se le toman **instantáneas** (*snapshots*), que son respaldos. Vive en **una** zona.
+- **Almacén de instancia**: disco pegado al servidor, rapidísimo. Al detener la instancia, **se pierde todo**. Sirve para archivos temporales de un pipeline.
+- **EFS**: carpeta compartida entre varias instancias a la vez.
+
+Al terminar la instancia, el disco raíz se borra, pero los **adicionales no**, y siguen cobrando. Revisa *Volúmenes* después de cada práctica.
+
+#### Una sesión de trabajo completa
+```bash
+ssh -i llave.pem ubuntu@IP
+sudo apt update && sudo apt install -y awscli tmux
+tmux new -s pipe                            # la sesión sigue si se cae tu internet
+aws s3 sync s3://mi-proyecto/raw/ raw/
+./pipeline.sh |& tee registro.log
+aws s3 sync results/ s3://mi-proyecto/results/
+exit                                        # y luego TERMINAR la instancia en la consola
+```
+`tmux` te salva: si se corta la conexión, vuelves con `tmux attach -t pipe`.
+
+#### Entrar sin abrir el puerto 22
+**Session Manager** abre una terminal desde el navegador, sin llave ni puerto abierto, y deja registro. Es más seguro que SSH.
+
+#### Escalar y repartir
+**Auto Scaling** agrega o quita instancias. **Elastic Load Balancing** reparte el tráfico. Juntos, en dos zonas, dan alta disponibilidad: es la arquitectura que más dibuja el examen.
+
+### Errores comunes
+- **Olvidar la instancia encendida un fin de semana.** Pon una alarma de presupuesto y termina al acabar.
+- **"Connection timed out" en SSH.** El grupo de seguridad no permite tu IP, o tu IP cambió.
+- **"Permission denied (publickey)".** Usuario equivocado: `ubuntu` en Ubuntu, `ec2-user` en Amazon Linux.
+- **Perder la llave `.pem`.** Solo se descarga una vez.
+
 ### Ejercicios
 
 **Ejercicio.** Alinear con STAR contra el genoma humano pide unos 32 GB de memoria. ¿Familia `c` o `r`?
@@ -3952,6 +7289,10 @@ Grupo de seguridad correcto para SSH: puerto **22**, origen **Mi IP**. Si pones 
 **Ejercicio.** ¿Usarías spot para la base de datos de una clínica?
 
 **Solución.** No: la pueden interrumpir en cualquier momento. Spot es para trabajos que se pueden pausar y reanudar.
+
+**Ejercicio.** Un pipeline de 6 horas tolera interrupciones. Bajo demanda cuesta 0.504 USD por hora, y spot 0.18. ¿Cuánto ahorras en 20 corridas al mes?
+
+**Solución.** Bajo demanda: 6 × 20 × 0.504 = 60.48 USD. Spot: 6 × 20 × 0.18 = 21.60 USD. Ahorras cerca de **39 USD al mes**, 64%.
 
 ### Pasos de hoy
 - [ ] Estudia el módulo de cómputo del curso.
@@ -4014,6 +7355,58 @@ pidiendo 2 de 20 columnas          → lee cerca de 0,3 GB
 ```
 **Parquet** guarda por columnas y comprime. Regla práctica: para analizar, Parquet en vez de CSV.
 
+### Más a fondo
+#### Dentro de RDS
+- Motores: PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, Db2 y **Aurora** (la versión de Amazon, compatible con PostgreSQL y MySQL).
+- **Multi-AZ**: una copia lista en otra zona. Es para **no caerse**, no para ir más rápido.
+- **Réplicas de lectura**: copias para consultar. Son para **ir más rápido** en lecturas.
+- Respaldos automáticos hasta 35 días y restauración a un minuto exacto.
+
+Multi-AZ y réplica de lectura es una pregunta fija del examen.
+
+#### Athena en la práctica
+Tienes archivos en `s3://datos/sesiones/anio=2026/mes=03/`. Creas la tabla encima, sin mover nada:
+
+```sql
+CREATE EXTERNAL TABLE sesiones (
+  id INT, paciente_id INT, ktv DOUBLE, costo DOUBLE
+)
+PARTITIONED BY (anio INT, mes INT)
+STORED AS PARQUET
+LOCATION 's3://datos/sesiones/';
+
+MSCK REPAIR TABLE sesiones;          -- descubre las particiones
+
+SELECT AVG(ktv) FROM sesiones WHERE anio = 2026 AND mes = 3;
+```
+Como filtras por partición, Athena solo abre la carpeta de marzo. Cobra 5 USD por TB leído, así que una consulta de 1 GB cuesta medio centavo.
+
+#### CSV contra Parquet
+| | CSV | Parquet |
+|---|---|---|
+| Se abre con el bloc de notas | sí | no |
+| Guarda tipos de dato | no | sí |
+| Tamaño | grande | 3 a 10 veces menor |
+| Leer 2 columnas de 50 | lee todo | lee solo esas 2 |
+
+En pandas: `df.to_parquet("sesiones.parquet")` y `pd.read_parquet(..., columns=["ktv"])`.
+
+#### El lago y sus tres capas
+- **Bronce**: tal como llegó.
+- **Plata**: limpio y con tipos correctos.
+- **Oro**: agregado, listo para el tablero.
+
+Verás esta arquitectura en muchas ofertas de ingeniería de datos. Un lago sin catálogo ni orden se vuelve un **pantano**: nadie sabe qué hay.
+
+#### Otros nombres que salen en el examen
+ElastiCache (memoria, muy rápido), Neptune (grafos), DocumentDB (compatible con MongoDB), OpenSearch (búsqueda de texto), Kinesis (datos en vivo), QuickSight (tableros), EMR (Spark y Hadoop administrados), DMS (migrar bases).
+
+### Errores comunes
+- **Usar Multi-AZ para acelerar lecturas.** La copia de reserva clásica no atiende consultas.
+- **Correr reportes pesados en la base de la aplicación.** La app se pone lenta para los pacientes.
+- **Guardar millones de archivos de 10 KB en el lago.** Athena se vuelve lento. Junta en archivos de unos 128 MB o más.
+- **DynamoDB para informes con JOIN.** No los tiene.
+
 ### Ejercicios
 
 **Ejercicio.** ¿RDS, Redshift, DynamoDB o Athena? (a) sistema de citas; (b) informe anual sobre 8 años de historia, todos los días; (c) consultar una vez al mes unos logs en S3; (d) sesiones de usuarios de una app con millones de accesos.
@@ -4023,6 +7416,10 @@ pidiendo 2 de 20 columnas          → lee cerca de 0,3 GB
 **Ejercicio.** ¿Por qué no correr los informes pesados directamente en la base de la aplicación?
 
 **Solución.** Porque compiten por los recursos y vuelven lenta la operación diaria. Se copian los datos a un almacén aparte o a una réplica de lectura.
+
+**Ejercicio.** Un reporte de Athena lee 200 GB en CSV cada día. ¿Cuánto cuesta al mes y qué dos cambios lo bajan?
+
+**Solución.** 0.2 TB × 5 USD × 30 = **30 USD al mes**. Cambios: pasar a Parquet y pedir solo las columnas necesarias; y particionar por fecha para leer solo el día nuevo. Con los dos suele quedar en centavos.
 
 ### Pasos de hoy
 - [ ] Estudia el módulo de bases de datos y análisis.
@@ -4086,6 +7483,38 @@ md5sum -c checksums.md5             # debe decir OK en cada archivo
 ```
 Costo aproximado de guardar 100 GB en Standard: 100 × 0.023 USD = **2.3 USD al mes**. Confirma el precio de tu región en la calculadora de AWS.
 
+### Más a fondo
+#### Un README de arquitectura que se entiende
+```mermaid
+flowchart LR
+  S[Secuenciador] -->|FASTQ + md5| R[(S3 raw/)]
+  R --> E[EC2 spot: pipeline]
+  E --> P[(S3 processed/)]
+  E --> F[(S3 results/)]
+  F --> A[Athena] --> T[Tablero]
+```
+Debajo, una tabla de cuatro columnas: servicio, para qué, por qué ese y no otro, y costo aproximado al mes. La columna **por qué ese** es la que lee un entrevistador.
+
+#### Metadatos: el archivo que nadie hace
+`metadata/muestras.csv`:
+```texto
+muestra,paciente_cod,condicion,tejido,fecha_extraccion,lote,lecturas
+S01,P-014,tumor,colon,2026-02-10,1,31200455
+S02,P-014,normal,colon,2026-02-10,1,29844120
+```
+Nada de nombres ni cédulas: solo un código. La tabla que relaciona código y persona vive en otro sitio, con otros permisos. La columna **lote** te salvará en RNA-seq.
+
+#### Calcular el costo completo
+No es solo guardar: también se paga por **peticiones** y por **sacar datos a internet** (los primeros 100 GB al mes son gratis; después, cerca de 0.09 USD por GB). Entrar datos es gratis. Mover datos entre S3 y EC2 de la **misma región** también es gratis: por eso conviene procesar donde están los datos.
+
+#### Limpiar al terminar
+Vacía y borra el bucket si no lo vas a usar, termina instancias, borra volúmenes e instantáneas, y mira *Billing, Bills* dos días después para confirmar que todo quedó en 0.
+
+### Errores comunes
+- **Subir datos de pacientes reales a tu cuenta personal.** Nunca. Usa datos públicos.
+- **No verificar el `md5sum`.** Un FASTQ cortado puede dar resultados casi normales.
+- **Capturas con tu número de cuenta visible.** Tápalo.
+
 ### Pasos de hoy
 - [ ] Diseña la estructura para uno de tus proyectos y renombra los archivos con el patrón.
 - [ ] Con cuenta: instala AWS CLI y súbelo con sync. Sin cuenta: haz la misma estructura en local con `checksums.md5`.
@@ -4107,6 +7536,82 @@ Costo aproximado de guardar 100 GB en Standard: 100 × 0.023 USD = **2.3 USD al 
 
 - **¿Qué formato de fecha se usa en nombres de archivo?**
   AAAA-MM-DD, porque se ordena solo.
+
+
+## Examen de la semana 9
+
+1. ¿Quién aplica los parches del sistema operativo en una instancia EC2?
+   - a) Nadie, se hace solo
+   - b) El cliente
+   - c) El fabricante del procesador
+   - d) AWS
+
+2. Agregar servidores automáticamente cuando sube la demanda y quitarlos después es...
+   - a) durabilidad
+   - b) elasticidad
+   - c) latencia
+   - d) alta disponibilidad
+
+3. Un usuario tiene un `Allow` para borrar por su grupo y un `Deny` directo. ¿Puede borrar?
+   - a) Sí: el grupo tiene prioridad
+   - b) Sí: el Allow es más reciente
+   - c) Depende del orden en el JSON
+   - d) No: un Deny explícito siempre gana
+
+4. Una función Lambda debe leer un bucket. ¿Cómo le das acceso?
+   - a) Haciendo público el bucket
+   - b) Con la cuenta raíz
+   - c) Con una clave de acceso en el código
+   - d) Con un rol de IAM asignado a la función
+
+5. Datos que casi nunca se abren, deben guardarse 7 años y se puede esperar horas. ¿Qué clase de S3?
+   - a) One Zone-IA
+   - b) Intelligent-Tiering
+   - c) Standard
+   - d) Glacier Deep Archive
+
+6. ¿Qué describe los "once nueves" de S3?
+   - a) La disponibilidad
+   - b) La durabilidad: probabilidad de no perder el objeto
+   - c) El nivel de cifrado
+   - d) La velocidad
+
+7. Detuviste una instancia EC2. ¿Qué sigues pagando?
+   - a) El sistema operativo
+   - b) El volumen EBS
+   - c) El cómputo
+   - d) Nada
+
+8. ¿Para cuál tarea sirve mejor una instancia spot?
+   - a) El servidor web principal
+   - b) La base de datos de un hospital
+   - c) Un pipeline que puede reanudarse si se interrumpe
+   - d) Un proceso que no puede detenerse
+
+9. ¿Qué servicio consulta con SQL archivos que están en S3, sin servidores?
+   - a) DynamoDB
+   - b) Athena
+   - c) RDS
+   - d) ElastiCache
+
+10. La aplicación hace muchas lecturas y la base RDS está saturada. ¿Qué agregas?
+   - a) Multi-AZ
+   - b) Más respaldos
+   - c) Un grupo de seguridad
+   - d) Réplicas de lectura
+
+**Respuestas**
+
+- 1b: EC2 es IaaS: AWS cuida el equipo y tú el sistema operativo hacia arriba.
+- 2b: Elasticidad es crecer **y** encogerse según el uso.
+- 3d: Primero se buscan los Deny. Si hay uno, se acabó.
+- 4d: El rol entrega credenciales temporales que se renuevan solas.
+- 5d: Es la más barata, y la espera está permitida por el enunciado.
+- 6b: La disponibilidad de Standard es 99.99%.
+- 7b: El disco existe aunque la máquina esté apagada.
+- 8c: AWS puede retirarla con 2 minutos de aviso.
+- 9b: Cobra por los datos que lee.
+- 10d: Multi-AZ protege de caídas; las réplicas reparten las lecturas.
 
 
 # Semana 10: AWS para datos + certificación
@@ -4147,6 +7652,69 @@ print(f"Entraron {n0}, salieron {len(df)}, fechas inválidas: {len(malas)}")
 ```
 Un buen ETL **reporta** cuántas filas entraron, salieron y se rechazaron.
 
+### Más a fondo
+#### Un trabajo de Glue, línea por línea
+```python
+import sys
+from awsglue.context import GlueContext
+from pyspark.context import SparkContext
+from pyspark.sql import functions as F
+
+spark = GlueContext(SparkContext()).spark_session
+
+# Extraer: del catálogo, sin escribir rutas
+df = spark.table("clinica.sesiones_crudo")
+
+# Transformar
+limpio = (df.dropDuplicates(["id"])
+            .withColumn("fecha", F.to_date("fecha"))
+            .filter(F.col("fecha").isNotNull())
+            .withColumn("kg", F.round(F.col("peso_pre") - F.col("peso_post"), 1))
+            .withColumn("anio", F.year("fecha")).withColumn("mes", F.month("fecha")))
+
+# Cargar: Parquet particionado
+limpio.write.mode("overwrite").partitionBy("anio", "mes").parquet("s3://clinica/plata/sesiones/")
+```
+Si conoces pandas, lees PySpark: `withColumn` crea columnas, `filter` filtra, `groupBy().agg()` agrupa. La gran diferencia: Spark es **perezoso**. No hace nada hasta la última línea; antes solo arma el plan.
+
+#### Glue Studio
+La misma transformación con cajas y flechas. Genera el código anterior. Sirve para empezar o para equipos que no programan.
+
+#### Dónde encaja
+```texto
+App (RDS) -> S3 bronce -> Glue Job -> S3 plata -> Glue Job -> Redshift -> QuickSight
+                 \__ rastreador __ Catálogo __ Athena consulta cualquiera de las capas
+```
+Quien ordena los pasos y las horas es un **orquestador**: *Glue Workflows*, *Step Functions* o **Airflow**. Airflow aparece mucho en ofertas: sirve para definir en Python qué tarea va después de cuál y qué hacer si falla.
+
+#### Cuatro propiedades de un buen ETL
+1. **Idempotente**: si lo corres dos veces, el resultado es el mismo. No duplica.
+2. **Con controles**: compara filas de entrada y de salida, y falla si algo no cuadra.
+3. **Con registro**: qué corrió, cuándo, cuántas filas.
+4. **Incremental**: procesa lo nuevo, no todo cada día. En Glue se llaman *job bookmarks*.
+
+#### Calidad de datos que detiene el proceso
+```python
+import pandas as pd
+def validar(df, minimo=100):
+    reglas = {
+        "hay suficientes filas":     len(df) >= minimo,
+        "id sin repetir":            df["id"].is_unique,
+        "fecha sin vacíos":          df["fecha"].notna().all(),
+        "ktv entre 0.3 y 3":         df["ktv"].dropna().between(.3, 3).all(),
+        "vacíos de ktv bajo 10%":    df["ktv"].isna().mean() < .10,
+    }
+    for r, ok in reglas.items(): print("OK   " if ok else "FALLA", r)
+    if not all(reglas.values()): raise ValueError("Datos rechazados: no se cargan")
+validar(pd.read_csv("sesiones.csv"))
+```
+
+### Errores comunes
+- **Proceso que agrega filas cada vez que se repite.** Usa sobrescribir por partición o `MERGE`.
+- **Terminar "con éxito" con 0 filas.** Pon un mínimo.
+- **El rastreador cambia un tipo solo** porque llegó un texto en una columna de números. Define tú el esquema en producción.
+- **Glue para 50 MB.** Tarda más arrancando que trabajando.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Glue o un script? (a) 300 MB diarios de una clínica; (b) 5 TB diarios de sensores; (c) unir 12 archivos de Excel.
@@ -4156,6 +7724,16 @@ Un buen ETL **reporta** cuántas filas entraron, salieron y se rechazaron.
 **Ejercicio.** Ayer entraron 10.000 filas y hoy 120. El proceso terminó "sin errores". ¿Qué le falta?
 
 **Solución.** Validaciones: comparar el volumen con los días anteriores y avisar si cae mucho. Que no falle no significa que esté bien.
+
+**Ejercicio.** Escribe `cargar(tabla, nuevas)`: une dos listas de diccionarios por `id`. Si el `id` ya existe, la versión **nueva** reemplaza a la vieja; si no, se agrega. Devuelve la lista ordenada por `id`. Debe ser idempotente: aplicarla dos veces da lo mismo.
+
+**Solución.** 
+```python
+def cargar(tabla, nuevas):
+    por_id = {f["id"]: f for f in tabla}
+    por_id.update({f["id"]: f for f in nuevas})     # lo nuevo reemplaza
+    return [por_id[k] for k in sorted(por_id)]
+```
 
 ### Pasos de hoy
 - [ ] Estudia el tema de Glue y analítica.
@@ -4221,6 +7799,58 @@ lambda_handler(evento("raw/muestra1_R1.fastq.gz"), None)
 lambda_handler(evento("raw/muestra1.txt"), None)
 ```
 
+### Más a fondo
+#### Los disparadores más usados
+| Disparador | Ejemplo |
+|---|---|
+| **S3** | llega un archivo |
+| **API Gateway** | alguien llama a una dirección web |
+| **EventBridge** | todos los días a las 6 a. m., o cuando ocurre un evento en AWS |
+| **SQS** | hay mensajes en una cola |
+| **DynamoDB Streams** | cambió un registro |
+
+#### Cómo se cobra
+**Invocaciones** (0.20 USD por millón) más **GB-segundo**: memoria asignada por duración. Una función de 512 MB que tarda 2 segundos gasta 1 GB-segundo. Gratis cada mes, siempre: 1 millón de invocaciones y 400.000 GB-segundo.
+
+Dato que sorprende: al subir la **memoria** también sube la CPU. A veces 1.024 MB termina en la mitad del tiempo que 512 MB y cuesta lo mismo.
+
+#### Todos los límites juntos
+| | Límite |
+|---|---|
+| Duración | 15 minutos |
+| Memoria | 128 MB a 10 GB |
+| Paquete en .zip | 250 MB descomprimido |
+| Imagen de contenedor | 10 GB |
+| Disco temporal `/tmp` | 512 MB, ampliable a 10 GB |
+| Ejecuciones a la vez | 1.000 por región (se puede ampliar) |
+
+Pandas y NumPy juntos rozan los 250 MB. Opciones: una **capa** ya preparada (*AWS SDK for pandas*) o una imagen de contenedor.
+
+#### Bien escrita
+```python
+import json, os, urllib.parse, boto3
+s3 = boto3.client("s3")                       # afuera: se reutiliza entre llamadas
+DESTINO = os.environ["BUCKET_DESTINO"]        # configuración, no texto fijo
+
+def lambda_handler(event, context):
+    for r in event["Records"]:                # puede venir más de un archivo
+        bucket = r["s3"]["bucket"]["name"]
+        clave = urllib.parse.unquote_plus(r["s3"]["object"]["key"])
+        print(json.dumps({"archivo": clave, "bytes": r["s3"]["object"]["size"]}))
+        s3.copy_object(Bucket=DESTINO, Key=clave, CopySource={"Bucket": bucket, "Key": clave})
+    return {"procesados": len(event["Records"])}
+```
+Tres detalles: el cliente se crea **fuera** para ahorrar en cada llamada; las claves con espacios o tildes llegan codificadas y hay que decodificarlas con `unquote_plus`; y lo que imprimes va a **CloudWatch Logs**, que es donde buscarás los errores.
+
+#### Cuando falla
+Si el disparador es asíncrono (S3), Lambda reintenta **2 veces**. Después el evento se pierde, salvo que configures una **cola de mensajes fallidos** (DLQ). Como puede ejecutarse dos veces para el mismo evento, tu función también debe ser **idempotente**.
+
+### Errores comunes
+- **Escribir en el mismo bucket que la dispara.** Bucle infinito y factura. Usa otro bucket o un prefijo distinto.
+- **Tiempo límite por defecto: 3 segundos.** Súbelo.
+- **Guardar datos en una variable global esperando que duren.** A veces siguen ahí, a veces no.
+- **"Unable to import module".** Falta la librería en el paquete, o se instaló en Windows y Lambda corre en Linux.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Sirve Lambda para...? (a) avisar por correo cuando llega un archivo; (b) un alineamiento de 3 horas; (c) convertir una imagen a miniatura.
@@ -4230,6 +7860,21 @@ lambda_handler(evento("raw/muestra1.txt"), None)
 **Ejercicio.** Tu función escribe su resultado en el **mismo** bucket que la activa. ¿Qué puede pasar?
 
 **Solución.** Un ciclo infinito: cada archivo que escribe la vuelve a activar, y eso cuesta. Se usa otro bucket u otro prefijo.
+
+**Ejercicio.** Escribe `lambda_handler(event, context)` que recorra **todos** los registros y devuelva `{"validos": [...], "rechazados": [...]}` con las claves. Es válida si termina en `_R1.fastq.gz` o `_R2.fastq.gz`.
+
+**Solución.** 
+```python
+import re
+
+def lambda_handler(event, context):
+    r = {"validos": [], "rechazados": []}
+    for reg in event["Records"]:
+        clave = reg["s3"]["object"]["key"]
+        ok = re.search(r"_R[12]\.fastq\.gz$", clave)
+        r["validos" if ok else "rechazados"].append(clave)
+    return r
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cámbialo para que acepte también `.fasta`.
@@ -4297,6 +7942,59 @@ print(f"S3: {s3:.2f} USD   Lambda: {lam:.2f} USD   Total: {s3+lam:.2f} USD")
 print("Instancia olvidada un mes:", round(0.25*24*30, 2), "USD")
 ```
 
+### Más a fondo
+#### Modelos de precio de cómputo
+| Modelo | Descuento aprox. | Compromiso | Para |
+|---|---|---|---|
+| Bajo demanda | 0 | ninguno | pruebas, picos imprevistos |
+| Savings Plans | hasta 72% | gastar X por hora, 1 o 3 años | uso constante, con libertad de cambiar de tipo |
+| Instancias reservadas | hasta 72% | tipo y región, 1 o 3 años | bases RDS estables |
+| Spot | hasta 90% | ninguno, te la pueden quitar | trabajos que se reanudan |
+| Host dedicado | más caro | servidor físico completo | licencias o normas que lo exigen |
+
+#### La calculadora de precios
+Entra a `calculator.aws`, agrega servicios, elige región y cantidad, y te da el costo mensual con un enlace para compartir. No pide cuenta. Practica con: una `t3.small` 24 horas, 50 GB de EBS y 100 GB en S3. Verás que el cómputo es casi todo el costo.
+
+#### Las herramientas de costo, sin confundirlas
+- **Pricing Calculator**: estimar **antes**.
+- **Budgets**: avisar al acercarse a un límite.
+- **Cost Explorer**: analizar lo **ya gastado** y proyectar.
+- **Cost and Usage Report**: el detalle línea por línea.
+- **Trusted Advisor**: recomienda qué apagar.
+- **Compute Optimizer**: recomienda un tamaño mejor.
+
+#### Etiquetas que sirven
+`Proyecto=rnaseq-colon`, `Entorno=pruebas`, `Responsable=samuel`. Luego las activas como **etiquetas de asignación de costos** en Billing; si no, no aparecen en los informes. Este paso lo olvida casi todo el mundo.
+
+#### Seguridad: qué servicio hace qué
+| Necesidad | Servicio |
+|---|---|
+| ¿Quién hizo qué? | CloudTrail |
+| ¿La configuración cumple las reglas? | Config |
+| ¿Hay actividad sospechosa? | GuardDuty |
+| ¿Mis servidores tienen vulnerabilidades? | Inspector |
+| ¿Hay cédulas o datos personales en S3? | Macie |
+| Guardar contraseñas y rotarlas | Secrets Manager |
+| Descargar certificados e informes de cumplimiento | Artifact |
+| Verlo todo junto | Security Hub |
+
+#### Lista contra cargos accidentales
+1. Presupuesto con alerta al 50, 80 y 100%.
+2. Al terminar cada práctica: instancias, volúmenes, instantáneas, IP elásticas, NAT Gateway, bases RDS.
+3. Mira **todas** las regiones: lo que creaste en Ohio no se ve desde Virginia.
+4. Un **NAT Gateway** cuesta más de 30 USD al mes solo por existir. Es la sorpresa más común.
+
+#### Evitar cobros por accidente
+Las causas típicas de una factura inesperada: una instancia EC2 o una base RDS que quedó encendida, discos EBS y copias que sobreviven a la instancia, una IP pública sin usar, una puerta NAT, y pruebas en **otra región** que ya olvidaste.
+
+Rutina al terminar cada práctica: abre **Billing**, mira *Bills* por servicio y región, borra lo que creaste y confirma que tu presupuesto de alerta sigue activo. Las condiciones de la capa gratuita cambian; revisa las de tu cuenta en *Billing, Free Tier* antes de empezar.
+
+### Errores comunes
+- **Pensar que Budgets apaga cosas.** Solo avisa (puedes configurarle acciones, pero no vienen puestas).
+- **Comprar un compromiso de 3 años para un proyecto de 3 meses.**
+- **Guardar contraseñas en variables de entorno a la vista de todos.** Usa Secrets Manager.
+- **Confundir Inspector (vulnerabilidades) con GuardDuty (amenazas en curso).**
+
 ### Ejercicios
 
 **Ejercicio.** ¿CloudTrail o CloudWatch? (a) "¿quién borró el bucket?"; (b) "avísame si la CPU pasa de 80%".
@@ -4306,6 +8004,14 @@ print("Instancia olvidada un mes:", round(0.25*24*30, 2), "USD")
 **Ejercicio.** ¿Qué pilar se refuerza al poner la base de datos en dos zonas de disponibilidad?
 
 **Solución.** Fiabilidad.
+
+**Ejercicio.** Tienes un servidor que corre todo el año sin parar, un pipeline nocturno reanudable y un entorno de pruebas que se usa 2 horas a la semana. ¿Qué modelo de precio para cada uno?
+
+**Solución.** Servidor constante: **Savings Plan**. Pipeline reanudable: **spot**. Pruebas: **bajo demanda**, y apagarlo al terminar.
+
+**Ejercicio.** ¿Config, CloudTrail o Macie? (a) avisar si alguien hace público un bucket; (b) saber quién lo hizo; (c) encontrar cédulas en archivos.
+
+**Solución.** (a) Config, que evalúa la configuración contra reglas. (b) CloudTrail. (c) Macie.
 
 ### Pasos de hoy
 - [ ] Estudia el módulo de seguridad y el de precios.
@@ -4372,6 +8078,46 @@ Más servicios que suelen salir, en una línea:
 - **Organizations**: maneja varias cuentas y una sola factura.
 - **SageMaker**: entrenar y desplegar modelos. **Batch**: trabajos grandes por lotes.
 
+### Más a fondo
+#### Diccionario de servicios por familia
+**Cómputo**: EC2 (servidor), Lambda (función), Fargate (contenedores sin servidor), ECS y EKS (orquestar contenedores; EKS es Kubernetes), Batch (trabajos por lotes), Elastic Beanstalk (subes tu app y él arma todo), Lightsail (servidor sencillo de precio fijo).
+
+**Almacenamiento**: S3 (objetos), EBS (disco de una instancia), EFS (carpeta compartida Linux), FSx (Windows y alto rendimiento), Storage Gateway (puente con tu centro de datos), AWS Backup.
+
+**Redes**: VPC (red privada), Route 53 (nombres), CloudFront (contenido cerca del usuario), API Gateway, Direct Connect (cable dedicado), VPN, ELB (reparte tráfico), Global Accelerator.
+
+**Integración**: SQS (cola: un mensaje, un receptor), SNS (aviso: un mensaje, muchos), EventBridge (eventos), Step Functions (pasos en orden).
+
+**Gestión**: CloudWatch, CloudTrail, CloudFormation, Systems Manager, Organizations (varias cuentas, factura única), Control Tower.
+
+**Inteligencia artificial**: SageMaker AI (entrenar modelos), Bedrock (modelos generativos por API), Comprehend (texto), Rekognition (imágenes), Textract (extraer de documentos), Transcribe, Polly, Translate, Lex (chatbots), Amazon Q (asistente).
+
+**Migración**: DMS (bases de datos), Application Migration Service, DataSync y la familia Snow.
+
+#### Planes de soporte
+AWS renovó sus planes. Desde el **1 de enero de 2027** quedan así:
+
+| Plan | Lo que debes recordar |
+|---|---|
+| Basic | gratis; documentación, foros y ayuda con la facturación |
+| Business Support+ | desde 29 USD al mes; 24 horas todos los días; respuesta crítica en 30 minutos |
+| Enterprise | desde 5.000 USD al mes; asesor técnico dedicado (TAM); respuesta crítica en 15 minutos |
+| Unified Operations | desde 50.000 USD al mes; para operaciones críticas; respuesta en 5 minutos |
+
+Los planes **Developer**, **Business** y **Enterprise On-Ramp** se retiran en esa fecha. Muchos cursos y simulacros todavía los mencionan, y el examen puede tardar en actualizarse: reconoce los dos grupos de nombres. La pista que no cambia es **TAM = Enterprise**.
+
+#### Marco de adopción (CAF): 6 perspectivas
+Negocio, Personas y Gobierno (lado empresarial); Plataforma, Seguridad y Operaciones (lado técnico). Suele salir una pregunta.
+
+#### Las "R" de la migración
+*Rehost* (mover tal cual), *replatform* (pequeños ajustes), *refactor* (rediseñar), *repurchase* (cambiar por un SaaS), *retire* (apagar), *retain* (dejar donde está), *relocate* (mover sin cambios a nivel de virtualización).
+
+### Errores comunes
+- **SNS y SQS al revés.** SNS **N**otifica a muchos; SQS es una **Q** de *queue*, cola.
+- **CloudFront y CloudFormation.** Uno reparte contenido, el otro crea infraestructura.
+- **EBS para compartir entre servidores.** Eso es EFS.
+- **Estudiar la configuración de cada servicio.** Este examen pide reconocer.
+
 ### Ejercicios
 
 **Ejercicio.** Un pipeline genómico debe correr cientos de tareas de 2 horas y apagarse al terminar. ¿Lambda, Batch o EC2 fija?
@@ -4385,6 +8131,10 @@ Más servicios que suelen salir, en una línea:
 **Ejercicio.** "Recibir recomendaciones para ahorrar y cerrar huecos de seguridad". ¿Qué servicio?
 
 **Solución.** Trusted Advisor.
+
+**Ejercicio.** Empareja: (1) red privada propia; (2) mismo aviso a 5 sistemas; (3) contenedores sin manejar servidores; (4) extraer datos de facturas escaneadas; (5) crear 20 recursos desde un archivo.
+
+**Solución.** (1) VPC. (2) SNS. (3) Fargate. (4) Textract. (5) CloudFormation.
 
 ### Pasos de hoy
 - [ ] Haz el semáforo (verde, amarillo, rojo) con la guía oficial CLF-C02.
@@ -4437,6 +8187,35 @@ Cuenta los errores **por dominio** y multiplícalos por su peso. Fallar 3 en seg
 | Tecnología | 34% | 16 de 22 | sí |
 | Facturación | 12% | 6 de 8 | no |
 
+### Más a fondo
+#### Simulacro disponible aquí
+En **Repasar, Exámenes** hay una práctica del CLF-C02 en español, con reloj y explicación de cada respuesta. Haz esa y luego la oficial gratuita de AWS Skill Builder (20 preguntas).
+
+#### Cómo leer una pregunta de AWS
+*"Una empresa quiere ejecutar código en respuesta a la carga de imágenes, **con el menor esfuerzo operativo**. ¿Qué servicio cumple?"*
+1. **Qué hace**: ejecutar código por un evento.
+2. **Condición**: menor esfuerzo operativo, es decir, sin servidores.
+3. Descartas EC2 (administras), ECS (más piezas). Queda **Lambda**.
+
+#### Frases y lo que esconden
+| Frase | Pista |
+|---|---|
+| más rentable, uso predecible de 3 años | Savings Plans o reservada |
+| tolera interrupciones | spot |
+| muy duradero | S3 |
+| milisegundos, clave-valor | DynamoDB |
+| cumplir normas, descargar informes | Artifact |
+| varias cuentas, una factura | Organizations |
+| sin cambios en el código | rehost o Aurora compatible |
+
+#### Qué cuenta y qué no
+De las 65 preguntas, **15 no puntúan** (son de prueba) y no sabes cuáles. Responde todas con la misma atención y no te asustes con una rarísima: quizá es de esas.
+
+### Errores comunes
+- **Cambiar respuestas a última hora sin razón.** Cámbiala solo si recordaste algo concreto.
+- **No leer "elija DOS".** La pregunta con una sola marcada cuenta como mala.
+- **Responder con lo que harías tú** y no con lo que AWS recomienda.
+
 ### Pasos de hoy
 - [ ] Haz el conjunto de preguntas de práctica **oficial y gratuito** en AWS Skill Builder. Está en el plan de preparación del CLF-C02.
 - [ ] Llena la tabla de aciertos por dominio.
@@ -4480,6 +8259,28 @@ Cómo poner una certificación en curso, sin exagerar:
 
 Nunca la listes como obtenida antes de aprobar: se verifica en segundos.
 
+### Más a fondo
+#### Pasos para agendar
+1. Crea tu cuenta en **AWS Certification** (`aws.amazon.com/certification`), con correo personal.
+2. Nombre idéntico al documento.
+3. Elige CLF-C02, idioma español, y centro o en línea con Pearson VUE.
+4. Paga o ingresa el cupón.
+5. Haz la prueba del sistema si es en línea.
+
+#### Documentos y reglas
+Un documento oficial vigente con foto y firma. En línea: mesa vacía, sin relojes, sin audífonos y nadie en el cuarto. Te piden fotos del lugar antes de empezar. Puedes entrar hasta 30 minutos antes.
+
+#### Después de aprobar
+La certificación dura **3 años**. Recibes una insignia de Credly para LinkedIn y un **50% de descuento** en tu siguiente examen de AWS. Si piensas en ingeniería de datos, el siguiente paso natural es *Data Engineer Associate*.
+
+#### ¿Vale la pena para ti?
+Es una certificación básica: abre la conversación, no demuestra que sepas construir. Lo que convence es la certificación **más** un proyecto en la nube como el de la sesión 9.6. Si solo puedes pagar un examen y buscas trabajo de analista, prioriza PL-300.
+
+### Errores comunes
+- **Presentarlo sin haber abierto nunca la consola.** Se puede aprobar, pero en la entrevista se nota.
+- **Olvidar la zona horaria** al agendar en línea.
+- **Pagar un curso caro.** AWS Skill Builder tiene la preparación oficial gratis, en español.
+
 ### Pasos de hoy
 - [ ] Decide cuál certificación va primero y escribe por qué.
 - [ ] Agenda si cumples las condiciones; si no, fija la fecha del próximo simulacro.
@@ -4497,6 +8298,82 @@ Nunca la listes como obtenida antes de aprobar: se verifica en segundos.
 
 - **¿Cómo pones en el CV una certificación que aún no tienes?**
   "En preparación", con fecha prevista. Nunca como obtenida.
+
+
+## Examen de la semana 10
+
+1. ¿Qué significa que un ETL sea idempotente?
+   - a) Solo se puede ejecutar una vez
+   - b) Ejecutarlo dos veces deja el mismo resultado
+   - c) Corre más rápido la segunda vez
+   - d) No necesita servidores
+
+2. ¿Qué hace un rastreador (crawler) de Glue?
+   - a) Transforma los datos
+   - b) Copia S3 a Redshift
+   - c) Borra duplicados
+   - d) Recorre los datos y registra su estructura en el catálogo
+
+3. ¿Cuál tarea **no** cabe en Lambda?
+   - a) Un alineamiento de 40 minutos
+   - b) Validar el nombre de un archivo
+   - c) Crear una miniatura
+   - d) Enviar un aviso
+
+4. Tu Lambda se dispara cuando llega un archivo al bucket A y escribe el resultado en el bucket A. ¿Qué riesgo hay?
+   - a) Que S3 rechace el archivo
+   - b) Que Lambda tarde más
+   - c) Ninguno
+   - d) Un bucle infinito que dispara la función una y otra vez
+
+5. ¿Qué herramienta te avisa antes de pasarte de 10 USD?
+   - a) Cost and Usage Report
+   - b) AWS Budgets
+   - c) CloudTrail
+   - d) Pricing Calculator
+
+6. ¿Qué servicio busca datos personales en tus archivos de S3?
+   - a) Inspector
+   - b) GuardDuty
+   - c) Shield
+   - d) Macie
+
+7. Uso de cómputo constante por 3 años y quieres cambiar de tipo de instancia cuando haga falta. ¿Qué eliges?
+   - a) Host dedicado
+   - b) Savings Plan de cómputo
+   - c) Spot
+   - d) Bajo demanda
+
+8. Un mensaje debe llegar a la vez a correo, a una cola y a una función. ¿Qué servicio?
+   - a) Route 53
+   - b) SNS
+   - c) SQS
+   - d) Step Functions
+
+9. ¿Qué servicio crea infraestructura a partir de una plantilla?
+   - a) CloudFront
+   - b) CloudWatch
+   - c) CloudTrail
+   - d) CloudFormation
+
+10. Una pregunta pide "el menor esfuerzo operativo". ¿Qué tipo de respuesta suele ganar?
+   - a) Una solución propia
+   - b) El servicio más barato
+   - c) EC2 con más memoria
+   - d) El servicio administrado o sin servidor
+
+**Respuestas**
+
+- 1b: Evita duplicados cuando se reintenta después de una falla.
+- 2d: La transformación la hace el trabajo (job).
+- 3a: El máximo es 15 minutos por ejecución.
+- 4d: Escribe en otro bucket, o limita el disparador a un prefijo distinto.
+- 5b: Avisa. No apaga los recursos.
+- 6d: Inspector busca vulnerabilidades y GuardDuty, actividad sospechosa.
+- 7b: Te comprometes a un gasto por hora, no a un tipo de máquina.
+- 8b: SNS publica una vez y entrega a muchos suscriptores.
+- 9d: Es infraestructura como código.
+- 10d: Menos operación significa que AWS hace más por ti.
 
 
 # Semana 11: Docker: contenedores
@@ -4539,6 +8416,47 @@ docker run --rm quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0 fastqc --version
 - `--rm`: borra el contenedor al terminar.
 - `-it`: te deja escribir dentro.
 
+### Más a fondo
+#### Qué pasa cuando escribes `docker run`
+1. Docker busca la imagen en tu equipo.
+2. Si no está, la descarga del registro (por defecto, Docker Hub).
+3. Crea un contenedor: la imagen más una capa vacía donde se puede escribir.
+4. Ejecuta el comando.
+5. **Cuando el comando termina, el contenedor se detiene.** Por eso `docker run ubuntu` "no hace nada": no le diste tarea.
+
+#### Estados de un contenedor
+```texto
+create -> created -> start -> running -> stop -> exited -> rm -> (no existe)
+```
+| Quiero | Comando |
+|---|---|
+| Ver los que corren | `docker ps` |
+| Ver todos | `docker ps -a` |
+| Leer qué imprimió | `docker logs nombre` |
+| Entrar a uno que corre | `docker exec -it nombre bash` |
+| Ver cuánta memoria usa | `docker stats` |
+| Bajar sin ejecutar | `docker pull imagen:etiqueta` |
+| Limpiar lo que no uso | `docker system prune` (pide confirmación) |
+
+Con `--name mi-app` le pones nombre; si no, Docker inventa uno como `sleepy_einstein`.
+
+#### Leer el nombre de una imagen
+`quay.io/biocontainers/samtools:1.21--h50ea8bc_0` es: registro, organización, imagen y etiqueta. Sin registro, asume Docker Hub. Sin etiqueta, asume `latest`, que **no** significa "la más nueva": es solo un nombre, y puede cambiar mañana.
+
+Para la máxima exactitud se usa el **digest** (`imagen@sha256:...`), que identifica el contenido byte por byte.
+
+#### Contenedores en un clúster
+En los centros de cómputo de universidades no te dejan usar Docker, porque da permisos de administrador. Usan **Apptainer** (antes Singularity), que corre las mismas imágenes: `apptainer pull docker://quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0`. Conocer el nombre suma en entrevistas de bioinformática.
+
+#### Docker Desktop y su licencia
+Es gratis para uso personal, educación y empresas pequeñas; las grandes pagan. Alternativa: instalar Docker Engine directamente dentro de WSL2, que es gratuito.
+
+### Errores comunes
+- **"Cannot connect to the Docker daemon".** Docker Desktop no está abierto, o falta activar la integración con tu Ubuntu en *Settings, Resources, WSL integration*.
+- **"port is already allocated".** Otro programa usa ese puerto. Cambia el de la izquierda.
+- **El disco se llena.** Imágenes viejas acumuladas: `docker system df` lo muestra.
+- **Imagen de otra arquitectura.** En un Mac con chip M, agrega `--platform linux/amd64`.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Qué diferencia hay entre `docker rm` y `docker rmi`?
@@ -4552,6 +8470,10 @@ docker run --rm quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0 fastqc --version
 **Ejercicio.** Ejecutas `docker ps` y no aparece tu contenedor. ¿Se perdió?
 
 **Solución.** `docker ps` muestra solo los que están corriendo. Con `docker ps -a` ves también los detenidos.
+
+**Ejercicio.** Ejecutas `docker run -d python:3.12-slim` y al instante aparece como *Exited*. ¿Por qué y cómo lo dejas vivo para explorar?
+
+**Solución.** Su comando por defecto es abrir Python; sin una terminal conectada, termina enseguida. Para explorar: `docker run -it --rm python:3.12-slim bash`.
 
 ### Pasos de hoy
 - [ ] Instala Docker Desktop con el motor WSL2 (gratis para uso personal y educativo).
@@ -4618,6 +8540,66 @@ docker run --rm analisis:1.0
 ```
 El punto final de `docker build` es la carpeta donde están los archivos. Olvidarlo es el error más común.
 
+### Más a fondo
+#### Capas: el mismo cambio, dos velocidades
+```dockerfile
+# Lento: cualquier cambio en tu código reinstala todo
+COPY . .
+RUN pip install -r requirements.txt
+
+# Rápido: solo reinstala si cambia requirements.txt
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+```
+En el segundo, cambiar una línea de tu script construye en 1 segundo en lugar de 2 minutos.
+
+#### Instalar paquetes del sistema sin engordar
+```dockerfile
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends procps curl \
+ && rm -rf /var/lib/apt/lists/*
+```
+Todo en **un solo** `RUN`. Si borras en otra instrucción, el archivo sigue ocupando espacio en la capa anterior. Es como tachar una página: sigue en el cuaderno.
+
+#### COPY o ADD
+Usa `COPY`. `ADD` además descomprime `.tar` y descarga direcciones: hace cosas que no se ven a simple vista.
+
+#### CMD y ENTRYPOINT con ejemplos
+| Dockerfile | `docker run img` | `docker run img --ayuda` |
+|---|---|---|
+| `CMD ["python","a.py"]` | `python a.py` | intenta ejecutar `--ayuda` y falla |
+| `ENTRYPOINT ["python","a.py"]` | `python a.py` | `python a.py --ayuda` |
+| `ENTRYPOINT ["python","a.py"]` y `CMD ["--ver"]` | `python a.py --ver` | `python a.py --ayuda` |
+
+Para una herramienta de línea de comandos, el tercero es el mejor: tiene un valor por defecto y acepta otros. Usa siempre la forma con corchetes: así el programa recibe la señal de apagado y cierra bien.
+
+#### Elegir la base
+| Base | Tamaño aprox. | Nota |
+|---|---|---|
+| `python:3.12` | 1 GB | trae compiladores |
+| `python:3.12-slim` | 130 MB | la mejor opción por defecto |
+| `python:3.12-alpine` | 50 MB | usa otra librería base (musl): pandas y NumPy pueden dar problemas o tardar en instalar |
+
+#### Construcción en varias etapas
+```dockerfile
+FROM python:3.12 AS armado
+COPY requirements.txt .
+RUN pip install --prefix=/instalado -r requirements.txt
+
+FROM python:3.12-slim
+COPY --from=armado /instalado /usr/local
+COPY src/ /app/
+CMD ["python", "/app/analisis.py"]
+```
+La primera etapa tiene los compiladores; la final, solo el resultado.
+
+### Errores comunes
+- **Olvidar el punto final** en `docker build -t x .`
+- **Poner contraseñas en `ENV` o `ARG`.** Quedan en la imagen para siempre, visibles con `docker history`.
+- **No tener `.dockerignore`.** Copias `.venv` y `.git`: la imagen pesa gigas y se rompe.
+- **`RUN cd /app`.** No dura: cada RUN empieza de nuevo. Usa `WORKDIR`.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Qué problema tiene este orden?
@@ -4635,6 +8617,14 @@ RUN pip install -r requirements.txt
 **Ejercicio.** ¿Por qué `python:3.12-slim` y no `python:3.12`?
 
 **Solución.** Es varias veces más pequeña: descarga y arranca más rápido y tiene menos cosas que puedan traer fallas de seguridad.
+
+**Ejercicio.** Tu imagen pesa 2.4 GB. Nombra cuatro formas de reducirla.
+
+**Solución.** (1) Base `slim`. (2) `.dockerignore` con datos, `.git` y `.venv`. (3) `--no-cache-dir` y borrar las listas de apt en el mismo RUN. (4) Varias etapas. Con `docker history imagen` ves qué capa pesa más, y empiezas por esa.
+
+**Ejercicio.** ¿Qué imprime `docker run img hola` si el Dockerfile termina en `ENTRYPOINT ["echo"]` y `CMD ["chao"]`?
+
+**Solución.** `hola`. El argumento que escribes reemplaza el CMD, y el ENTRYPOINT queda. Sin argumento imprimiría `chao`.
 
 ### Pasos de hoy
 - [ ] Crea una carpeta con un script corto, `requirements.txt` y el Dockerfile. Constrúyela y ejecútala.
@@ -4699,6 +8689,55 @@ Un servicio web:
 docker run --rm -p 8080:80 nginx:alpine   # abre http://localhost:8080
 ```
 
+### Más a fondo
+#### Tres formas de guardar
+| | Montar carpeta | Volumen | tmpfs |
+|---|---|---|---|
+| Dónde vive | tu carpeta | lo maneja Docker | memoria |
+| Se ve desde Windows | sí | no fácil | no |
+| Para | datos de análisis, código en desarrollo | bases de datos | secretos, temporales |
+| Se crea con | `-v "$PWD/datos":/datos` | `-v pgdatos:/var/lib/...` | `--tmpfs /tmp` |
+
+`--mount` dice lo mismo con más palabras y **da error si la carpeta no existe**; `-v` la crea vacía en silencio, y luego no entiendes por qué no hay datos:
+```bash
+docker run --mount type=bind,source="$PWD/datos",target=/datos,readonly imagen
+```
+
+#### Rutas en Windows
+Desde WSL, trabaja en `~/proyecto` y usa `$PWD`. En PowerShell es `${PWD}`. Montar `/mnt/c/...` funciona pero va lento.
+
+#### Respaldar un volumen
+```bash
+docker run --rm -v pgdatos:/d -v "$PWD":/salida alpine tar czf /salida/pgdatos.tgz -C /d .
+```
+Un contenedor pequeño monta los dos y copia de uno a otro. Para PostgreSQL es mejor `pg_dump`.
+
+#### Redes
+- **bridge** (por defecto): red privada. En la que Docker crea sola, los contenedores **no** se encuentran por nombre. En una que crees tú, sí.
+- **host**: usa la red de tu equipo directamente. Sin `-p`.
+- **none**: sin red. Útil para correr algo en lo que no confías.
+
+```bash
+docker network create clinica
+docker run -d --name db --network clinica -e POSTGRES_PASSWORD=clave postgres:17
+docker run --rm -it --network clinica postgres:17 psql -h db -U postgres
+```
+El segundo contenedor llega al primero escribiendo `db`.
+
+#### Tres "localhost" distintos
+- En tu navegador: tu equipo.
+- Dentro de un contenedor: ese contenedor.
+- Para llegar **desde** un contenedor **a tu equipo**: `host.docker.internal` (en Docker Desktop).
+
+#### ¿Quién puede entrar?
+`-p 5432:5432` abre el puerto a toda tu red local. Para que solo tú entres: `-p 127.0.0.1:5432:5432`.
+
+### Errores comunes
+- **Los archivos de salida quedan de `root`.** Usa `-u $(id -u):$(id -g)`.
+- **Montar encima de una carpeta con contenido.** La tuya **tapa** lo que traía la imagen.
+- **Rutas con espacios sin comillas.** `"$PWD/datos"` siempre entre comillas.
+- **Volúmenes sin nombre** acumulados. `docker volume ls` y `docker volume prune`.
+
 ### Ejercicios
 
 **Ejercicio.** Ejecutas `-p 5000:80`. ¿Qué dirección abres en tu navegador?
@@ -4708,6 +8747,10 @@ docker run --rm -p 8080:80 nginx:alpine   # abre http://localhost:8080
 **Ejercicio.** Tu app en un contenedor intenta conectarse a la base en `localhost:5432` y falla, aunque la base corre en otro contenedor. ¿Por qué?
 
 **Solución.** `localhost` es el propio contenedor de la app. Deben estar en la misma red y usar el **nombre** del contenedor de la base: `db:5432`.
+
+**Ejercicio.** Ejecutas `docker run -v datos:/datos imagen` esperando ver tu carpeta `datos` y aparece vacía. ¿Qué pasó?
+
+**Solución.** Sin ruta (`./datos` o `$PWD/datos`), Docker entiende que `datos` es el nombre de un **volumen** y crea uno nuevo, vacío. Escribe `-v "$PWD/datos":/datos`.
 
 ### Pasos de hoy
 - [ ] Monta una carpeta, crea un archivo desde el contenedor, bórralo y confirma que el archivo sigue ahí.
@@ -4785,6 +8828,67 @@ volumes:
 ```
 En un archivo `.env` al lado: `DB_PASSWORD=una_clave_de_prueba`. Ese archivo va en `.gitignore`.
 
+### Más a fondo
+#### Un compose completo, comentado
+```yaml
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ana
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Falta DB_PASSWORD en .env}
+      POSTGRES_DB: clinica
+    volumes:
+      - pgdatos:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro   # .sql que corren la primera vez
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ana -d clinica"]
+      interval: 5s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      DB_URL: postgresql://ana:${DB_PASSWORD}@db:5432/clinica
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+    ports: ["127.0.0.1:8000:8000"]
+
+volumes:
+  pgdatos:
+```
+Lo que casi todos fallan: los archivos de `./init` corren **solo si el volumen está vacío**. Si cambias el .sql y no pasa nada, es por eso.
+
+#### Desarrollo y producción
+Un segundo archivo cambia solo lo necesario:
+```yaml
+# compose.override.yaml se aplica solo, en tu equipo
+services:
+  app:
+    volumes: ["./src:/app/src"]          # editas y se ve sin reconstruir
+    command: fastapi dev src/api.py --host 0.0.0.0
+```
+En producción: `docker compose -f compose.yaml -f compose.prod.yaml up -d`. Ahí no montas código, no abres el puerto de la base y fijas versiones exactas.
+
+#### Varias copias
+`docker compose up -d --scale trabajador=3` levanta 3 réplicas. Solo funciona si el servicio **no** fija un puerto de tu equipo: tres no pueden usar el mismo. Para escalar en varias máquinas ya se usa **Kubernetes**.
+
+#### Comandos del día a día
+| Comando | Para |
+|---|---|
+| `docker compose up -d --build` | levantar y reconstruir |
+| `docker compose ps` | estado y salud |
+| `docker compose logs -f --tail 50 app` | últimas 50 líneas y seguir |
+| `docker compose run --rm app pytest` | tarea de una sola vez |
+| `docker compose config` | ver el archivo final con variables resueltas |
+
+### Errores comunes
+- **Tabuladores en YAML.** Solo espacios. El mensaje suele ser poco claro.
+- **Subir `.env` a Git.** Sube un `.env.example` con los nombres y sin valores.
+- **`version: "3"` al inicio.** Ya no se usa y muestra una advertencia.
+- **Cambiar el código y no ver el cambio.** Falta `--build` o montar la carpeta.
+
 ### Ejercicios
 
 **Ejercicio.** En Adminer, ¿qué escribes en el campo *Servidor*?
@@ -4794,6 +8898,10 @@ En un archivo `.env` al lado: `DB_PASSWORD=una_clave_de_prueba`. Ese archivo va 
 **Ejercicio.** Hiciste `docker compose down -v` y perdiste las tablas. ¿Qué pasó?
 
 **Solución.** `-v` borra los volúmenes, que es donde estaban los datos. Usa `down` sin `-v`.
+
+**Ejercicio.** Cambiaste la contraseña en `.env`, hiciste `up -d` y PostgreSQL la rechaza. ¿Por qué?
+
+**Solución.** La contraseña se define solo al **crear** la base, la primera vez. El volumen ya existe con la anterior. O la cambias con `ALTER USER` dentro de la base, o, si no te importan los datos, `down -v` y vuelves a levantar.
 
 ### Pasos de hoy
 - [ ] Levanta el ejemplo, entra a `localhost:8080` y crea una tabla.
@@ -4866,6 +8974,51 @@ COPY analisis.R /app/analisis.R
 ENTRYPOINT ["Rscript", "/app/analisis.R"]
 ```
 
+### Más a fondo
+#### Encontrar todas las dependencias
+- **Python**: no uses `pip freeze` de tu entorno general, que trae 300 paquetes. Crea uno nuevo, corre tu script e instala lo que vaya pidiendo. O usa `pipreqs carpeta/`, que lee tus `import`.
+- **R**: `renv::init()` y `renv::snapshot()` escriben `renv.lock` con las versiones exactas.
+- **Del sistema**: aparecen como errores al compilar.
+
+| Error | Paquete de Ubuntu |
+|---|---|
+| `libxml/tree.h` | `libxml2-dev` |
+| `curl/curl.h` | `libcurl4-openssl-dev` |
+| `openssl/ssl.h` | `libssl-dev` |
+| `zlib.h` | `zlib1g-dev` |
+| `hb-ft.h` (textshaping) | `libharfbuzz-dev libfribidi-dev` |
+
+#### Dockerfile para un proyecto en R
+```dockerfile
+FROM rocker/r-ver:4.4.2
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libxml2-dev libcurl4-openssl-dev libssl-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /proyecto
+COPY renv.lock .
+RUN R -e "install.packages('renv'); renv::restore()"
+COPY R/ R/
+ENTRYPOINT ["Rscript", "R/analisis.R"]
+```
+`rocker/r-ver` instala los paquetes desde una **fotografía de CRAN** de la fecha de esa versión: la misma imagen da las mismas versiones dentro de dos años.
+
+#### Fijar versiones, en serio
+| Escribes | Qué garantiza |
+|---|---|
+| `pandas` | nada |
+| `pandas>=2` | casi nada |
+| `pandas==2.2.3` | esa versión, pero no las que ella usa |
+| `pip freeze` completo | todas |
+| `uv.lock` o `pip-tools` con hash | todas, y que el archivo sea el mismo |
+
+#### Semilla y resultados iguales
+Aun con las mismas versiones, los decimales finales pueden variar por la librería matemática (BLAS) y el número de hilos. Es normal en el sexto decimal. No lo es en el segundo: ahí revisa la semilla y el orden de las filas.
+
+### Errores comunes
+- **Instalar paquetes de R con la última versión dentro del Dockerfile.** En seis meses no construye.
+- **Rutas fijas** como `read.csv("C:/Users/...")`. Recibe la ruta como argumento.
+- **Copiar los datos dentro de la imagen.** Se montan; así la imagen es pequeña y no lleva datos sensibles.
+- **Probar solo en tu equipo.** Constrúyela en otro, o con `--no-cache`, antes de darla por buena.
+
 ### Ejercicios
 
 **Ejercicio.** Tu contenedor dice "ModuleNotFoundError: No module named 'sklearn'", pero en tu equipo funciona. ¿Qué faltó?
@@ -4875,6 +9028,10 @@ ENTRYPOINT ["Rscript", "/app/analisis.R"]
 **Ejercicio.** El resultado en el contenedor difiere en el sexto decimal. ¿Qué revisas?
 
 **Solución.** Primero, que las versiones sean las mismas y que haya semilla fija. Si aún así difiere en decimales muy pequeños, es normal por diferencias de cálculo: compara con una tolerancia (`np.allclose`).
+
+**Ejercicio.** Al construir, `pip install` falla compilando un paquete con *gcc: command not found*. Da dos soluciones.
+
+**Solución.** (1) Instalar `build-essential` (mejor en una primera etapa, para que no quede en la imagen final). (2) Usar una versión del paquete que ya venga compilada para tu versión de Python: a menudo basta con bajar de Python 3.14 a 3.12.
 
 ### Pasos de hoy
 - [ ] Elige un script, quítale las rutas fijas y recíbelas como argumentos.
@@ -4926,6 +9083,46 @@ Clona tu repositorio en otra carpeta y sigue tu propio README al pie de la letra
      --entrada /datos/muestras.csv --salida /datos/predicciones.csv
 ```
 
+### Más a fondo
+#### Guardar el modelo con su ficha
+```python
+import joblib, sklearn, json, datetime
+joblib.dump(modelo, "modelo.joblib")
+json.dump({
+    "fecha": str(datetime.date.today()),
+    "sklearn": sklearn.__version__,
+    "variables": list(X.columns),
+    "auc_validacion": round(auc, 3),
+    "datos": "BRCA, 801 muestras, commit a1b2c3",
+    "no_usar_para": "diagnóstico clínico"
+}, open("modelo.json", "w"), indent=2, ensure_ascii=False)
+```
+Al predecir, compara `sklearn.__version__` con la ficha y avisa si no coincide.
+
+#### Validar la entrada antes de predecir
+```python
+import pandas as pd
+def revisar(df, esperadas):
+    faltan = [c for c in esperadas if c not in df.columns]
+    if faltan: raise SystemExit(f"Faltan columnas: {', '.join(faltan)}")
+    d = df[esperadas]                              # mismo orden que al entrenar
+    if d.isna().any().any(): print("Aviso: hay vacíos en", list(d.columns[d.isna().any()]))
+    return d
+print(revisar(pd.DataFrame({"b": [1, None], "a": [3, 4], "otra": [0, 0]}), ["a", "b"]))
+```
+El **orden** de las columnas importa. Muchos modelos no se quejan si vienen cambiadas: solo predicen mal.
+
+#### ¿Publicar la imagen o el Dockerfile?
+- **Dockerfile en GitHub**: siempre. Muestra cómo lo hiciste y pesa nada.
+- **Imagen en Docker Hub o GitHub Packages**: además, si quieres que se pruebe con un solo comando. Fija la etiqueta con versión.
+
+Con GitHub Actions puedes construirla y publicarla sola en cada versión: es tu primer paso de **integración continua**, y se ve muy bien en un portafolio.
+
+### Errores comunes
+- **Entrenar dentro del `docker run`** cada vez. Entrena aparte y guarda el modelo.
+- **Subir un modelo de 500 MB a Git.** Usa *Releases* de GitHub o Hugging Face.
+- **No decir qué formato espera el CSV.** Incluye un archivo de ejemplo pequeño.
+
 ### Pasos de hoy
 - [ ] Separa entrenamiento y predicción en tu proyecto de ML.
 - [ ] Escribe el Dockerfile y borra la imagen para reconstruir desde cero (`docker build --no-cache`).
@@ -4947,6 +9144,82 @@ Clona tu repositorio en otra carpeta y sigue tu propio README al pie de la letra
 
 - **¿Cómo pruebas que tu README está completo?**
   Clonas el repo en otra carpeta y lo sigues al pie de la letra.
+
+
+## Examen de la semana 11
+
+1. ¿Qué diferencia una imagen de un contenedor?
+   - a) Son lo mismo
+   - b) La imagen corre y el contenedor no
+   - c) El contenedor se guarda en Docker Hub
+   - d) La imagen es la plantilla fija y el contenedor una ejecución de ella
+
+2. ¿Qué significa la etiqueta `latest`?
+   - a) Que la imagen está verificada
+   - b) La versión más estable
+   - c) Es solo un nombre por defecto; puede cambiar y no garantiza nada
+   - d) La versión más nueva, siempre
+
+3. ¿Por qué se copia `requirements.txt` antes que el código?
+   - a) Por seguridad
+   - b) Para que la imagen pese menos
+   - c) Porque pip lo exige
+   - d) Para que cambiar el código no obligue a reinstalar las librerías
+
+4. Un Dockerfile tiene `RUN descargar archivo_de_1GB` y después `RUN rm archivo_de_1GB`. ¿Cuánto ocupa?
+   - a) Depende del registro
+   - b) 1 GB de más, porque quedó en la capa anterior
+   - c) Medio GB
+   - d) Nada, porque se borró
+
+5. En `-p 8080:80`, ¿cuál es el puerto de tu equipo?
+   - a) Los dos
+   - b) Ninguno
+   - c) 80
+   - d) 8080
+
+6. Tu app en un contenedor usa `localhost:5432` para llegar a la base, que está en otro contenedor. ¿Qué cambias?
+   - a) El puerto a 5433
+   - b) `localhost` por el nombre del servicio de la base
+   - c) Reinicias Docker
+   - d) Usas `127.0.0.1`
+
+7. ¿Qué hace `docker compose down -v`?
+   - a) Muestra la versión
+   - b) Baja los servicios y conserva los datos
+   - c) Valida el archivo
+   - d) Baja los servicios y borra los volúmenes con sus datos
+
+8. Cambiaste `init.sql`, pero la base no lo aplica al reiniciar. ¿Por qué?
+   - a) Falta reconstruir la imagen
+   - b) PostgreSQL ignora los .sql
+   - c) El archivo debe llamarse distinto
+   - d) Solo se ejecuta cuando el volumen está vacío
+
+9. R falla con *"libxml/tree.h: No such file or directory"*. ¿Qué falta?
+   - a) Un paquete del sistema: `libxml2-dev`
+   - b) Permisos de administrador
+   - c) Más memoria
+   - d) El paquete XML de R
+
+10. ¿Por qué solo debes abrir archivos `.pkl` o `.joblib` de fuentes confiables?
+   - a) Porque caducan
+   - b) Porque al cargarlos pueden ejecutar código
+   - c) Porque pesan mucho
+   - d) Porque no se pueden modificar
+
+**Respuestas**
+
+- 1d: De una imagen puedes tener muchos contenedores.
+- 2c: Para reproducir, fija una versión exacta.
+- 3d: Docker reutiliza las capas que no cambiaron.
+- 4b: Descarga, usa y borra en el mismo RUN.
+- 5d: Tuyo a la izquierda, interno a la derecha.
+- 6b: Dentro de un contenedor, localhost es él mismo.
+- 7d: Sin `-v` los datos quedan.
+- 8d: Es de las confusiones más comunes con la imagen de PostgreSQL.
+- 9a: Es una librería de Linux, no de R.
+- 10b: Es un riesgo de seguridad real, y buena respuesta de entrevista.
 
 
 # Semana 12: NoSQL, BigQuery y cierre del trimestre
@@ -4986,6 +9259,46 @@ Un documento no puede pasar de 16 MB.
 ```
 La EPS y las alergias van **incrustadas**. Las sesiones irían en otra colección, con `"paciente_id": "pac_001"`.
 
+### Más a fondo
+#### BSON: JSON con más tipos
+MongoDB guarda en **BSON**, una versión binaria de JSON. Le agrega tipos que JSON no tiene: fechas de verdad (`ISODate`), enteros y decimales exactos (`Decimal128`), y `ObjectId`. Si guardas una fecha como texto, no podrás restar ni agrupar por mes con facilidad.
+
+#### El `_id`
+Todo documento tiene uno, y es único en la colección. Si no lo pones, MongoDB crea un `ObjectId` de 12 bytes: los primeros 4 son la **hora de creación**. Por eso ordenar por `_id` es casi ordenar por fecha de inserción.
+
+#### Tres patrones para modelar
+| Patrón | Ejemplo | Cuándo |
+|---|---|---|
+| Incrustar todo | contactos dentro del paciente | pocos, se leen juntos |
+| Referenciar | sesiones en otra colección | crecen sin límite |
+| **Híbrido** | la sesión guarda `paciente_id` **y** el nombre | se muestra siempre junto y casi no cambia |
+
+El híbrido se llama *referencia extendida*. Duplicas un dato pequeño para evitar una unión en cada pantalla. El precio: si el nombre cambia, hay que actualizarlo en dos sitios.
+
+La pregunta que lo decide todo: **¿cómo se va a leer?** En SQL modelas según los datos; en MongoDB, según las consultas.
+
+#### Poner orden donde no lo hay
+El esquema flexible no te obliga a vivir en el caos. Puedes exigir reglas:
+```javascript
+db.createCollection("pacientes", { validator: { $jsonSchema: {
+  bsonType: "object",
+  required: ["nombre", "fecha_nacimiento"],
+  properties: {
+    nombre: { bsonType: "string" },
+    fecha_nacimiento: { bsonType: "date" },
+    sexo: { enum: ["F", "M", "Otro"] }
+  }}}})
+```
+
+#### Compass
+La pestaña **Schema** toma una muestra y te muestra qué campos existen, en qué porcentaje de documentos y con qué tipos. Es lo primero que debes abrir en una base ajena: ahí ves si `edad` es número en unos y texto en otros.
+
+### Errores comunes
+- **Un arreglo que crece sin fin** dentro de un documento. Llega al límite de 16 MB y cada vez es más lento.
+- **Traducir tablas a colecciones una por una.** Terminas haciendo uniones en una base que no está pensada para eso.
+- **Fechas como texto.**
+- **Nombres de campos distintos según quién programó.** Acuérdenlos por escrito y valídenlos.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Incrustar o referenciar? (a) signos vitales tomados cada minuto; (b) los 2 contactos de emergencia; (c) la lista de medicamentos del hospital.
@@ -4995,6 +9308,10 @@ La EPS y las alergias van **incrustadas**. Las sesiones irían en otra colecció
 **Ejercicio.** ¿Qué problema trae incrustar los datos completos de la EPS en cada paciente?
 
 **Solución.** Si la EPS cambia de nombre, hay que actualizar todos los documentos. A cambio, la lectura es rápida. Conviene si cambia muy poco.
+
+**Ejercicio.** Diseña el documento de un resultado de laboratorio: examen, paciente, fecha, y varios analitos con valor, unidad y rango de referencia. ¿Qué incrustas?
+
+**Solución.** Los analitos van **incrustados** en un arreglo: son pocos y siempre se leen con el examen. El paciente va **referenciado** con su código. Por ejemplo: `{ _id, paciente_id: "P-014", fecha: ISODate(...), examen: "Perfil renal", analitos: [ { nombre: "Creatinina", valor: 6.1, unidad: "mg/dL", min: 0.6, max: 1.2 } ] }`.
 
 ### Pasos de hoy
 - [ ] Crea una cuenta gratuita en MongoDB Atlas (nivel gratis) o levanta `mongo:8` con Docker.
@@ -5060,6 +9377,63 @@ db.sesiones.aggregate([
 ```
 El segundo `$match` va después de `$group`: es el HAVING.
 
+### Más a fondo
+#### Todos los operadores de comparación
+| Operador | Significa | Ejemplo |
+|---|---|---|
+| `$eq`, `$ne` | igual, distinto | `{ sexo: { $ne: "M" } }` |
+| `$gt`, `$gte` | mayor, mayor o igual | `{ edad: { $gte: 60 } }` |
+| `$lt`, `$lte` | menor, menor o igual | `{ ktv: { $lt: 1.2 } }` |
+| `$in`, `$nin` | en la lista, fuera de ella | `{ ciudad: { $in: ["Lorica", "Cereté"] } }` |
+| `$exists` | el campo existe | `{ telefono: { $exists: false } }` |
+| `$regex` | patrón de texto | `{ nombre: { $regex: "^ana", $options: "i" } }` |
+
+Dos condiciones sobre el **mismo** campo van juntas: `{ edad: { $gte: 60, $lt: 80 } }`. Si escribes la clave `edad` dos veces, la segunda borra la primera sin avisar.
+
+`$ne` también devuelve los documentos donde el campo **no existe**. Es lo contrario de SQL, donde el NULL se descarta.
+
+#### Dentro de arreglos
+```javascript
+// Alérgicos a la heparina: basta el valor
+db.pacientes.find({ alergias: "heparina" })
+
+// Un mismo analito que sea creatinina Y mayor que 5
+db.examenes.find({ analitos: { $elemMatch: { nombre: "Creatinina", valor: { $gt: 5 } } } })
+```
+Sin `$elemMatch`, la segunda aceptaría un examen con creatinina 1 y potasio 6: cada condición se cumple en un elemento distinto.
+
+#### Proyección
+`1` incluye y `0` excluye. No se mezclan, salvo `_id`, que se puede quitar siempre: `{ nombre: 1, "eps.nombre": 1, _id: 0 }`.
+
+#### Paginar
+`.sort({ fecha: -1 }).skip(20).limit(10)`. Con `skip` muy grande se vuelve lento, porque recorre lo que salta. Mejor: guarda la última fecha vista y filtra `{ fecha: { $lt: ultima } }`.
+
+#### Agregación con `$unwind`
+Abre un arreglo en filas. Es el paso que te falta para contar lo que está adentro:
+```javascript
+db.pacientes.aggregate([
+  { $unwind: "$alergias" },
+  { $group: { _id: "$alergias", n: { $sum: 1 } } },
+  { $sort: { n: -1 } }
+])
+```
+
+#### Índices
+```javascript
+db.sesiones.createIndex({ paciente_id: 1, fecha: -1 })
+db.sesiones.find({ paciente_id: "P-014" }).sort({ fecha: -1 }).explain("executionStats")
+```
+En la salida: `COLLSCAN` es recorrido completo, `IXSCAN` usa índice. Compara `totalDocsExamined` con `nReturned`: si examinó 100.000 para devolver 10, falta un índice. Es la misma lógica de EXPLAIN en SQL, y la regla del orden en el compuesto también es la misma.
+
+#### Modificar
+`updateOne({ _id: "P-014" }, { $set: { ciudad: "Lorica" } })`. Con `$push` agregas a un arreglo. Sin `$set`, MongoDB rechaza el cambio en `updateOne`; con `replaceOne` reemplazas el documento **entero**.
+
+### Errores comunes
+- **`{ "eps": { "regimen": "Subsidiado" } }`** en vez de `{ "eps.regimen": "Subsidiado" }`. El primero exige que `eps` sea **exactamente** eso, sin más campos.
+- **`"$sede"` sin el signo `$`** dentro de `$group`. Agrupa todo bajo el texto "sede".
+- **`deleteMany({})`.** Borra todo. Prueba antes el mismo filtro con `find`.
+- **`$match` al final.** Ponlo de primero para que use índices.
+
 ### Ejercicios
 
 **Ejercicio.** Escribe en MongoDB: `SELECT nombre FROM pacientes WHERE ciudad = 'Lorica' AND edad >= 60 ORDER BY nombre`.
@@ -5084,6 +9458,24 @@ db.pacientes.aggregate([
 **Ejercicio.** ¿Qué hace `$sum: 1`?
 
 **Solución.** Suma 1 por cada documento del grupo: es un COUNT(\*).
+
+**Ejercicio.** Escribe la consulta: pacientes de 60 a 79 años de Lorica o Cereté, solo nombre y ciudad.
+
+**Solución.** `db.pacientes.find({ edad: { $gte: 60, $lt: 80 }, ciudad: { $in: ["Lorica", "Cereté"] } }, { nombre: 1, ciudad: 1, _id: 0 })`
+
+**Ejercicio.** Escribe en Python, sin librerías, `agrupar(docs)`: el equivalente de `$match` (ktv no nulo), `$group` por `sede` con conteo y promedio, y `$sort` por promedio de mayor a menor. Devuelve una lista de diccionarios `{"_id": sede, "n": ..., "ktv": ...}` con el promedio a 2 decimales.
+
+**Solución.** 
+```python
+def agrupar(docs):
+    grupos = {}
+    for d in docs:
+        if d.get("ktv") is not None:                       # $match
+            grupos.setdefault(d["sede"], []).append(d["ktv"])
+    r = [{"_id": s, "n": len(v), "ktv": round(sum(v) / len(v), 2)}   # $group
+         for s, v in grupos.items()]
+    return sorted(r, key=lambda x: -x["ktv"])              # $sort
+```
 
 ### Pasos de hoy
 - [ ] Haz los módulos de consultas de la ruta gratuita de MongoDB (enlace abajo).
@@ -5144,6 +9536,61 @@ Respuesta de entrevista, en 40 segundos:
 
 > "Por defecto usaría una base relacional, porque los datos clínicos están muy relacionados y necesito exactitud e informes. Usaría documentos cuando la estructura cambia mucho entre registros, como los resultados de distintos equipos de laboratorio. Y si solo una parte es flexible, usaría PostgreSQL con una columna JSON, para no mantener dos sistemas."
 
+### Más a fondo
+#### ACID con una historia
+Un paciente paga 200.000 y se descuenta de su saldo:
+- **Atomicidad**: o se registra el pago y baja el saldo, o ninguna de las dos.
+- **Consistencia**: el saldo nunca queda negativo si la regla lo prohíbe.
+- **Aislamiento**: si dos cajeros cobran a la vez, no se pisan.
+- **Durabilidad**: si se va la luz justo después de confirmar, el pago sigue ahí.
+
+```sql
+BEGIN;
+UPDATE cuentas SET saldo = saldo - 200000 WHERE paciente_id = 14;
+INSERT INTO pagos (paciente_id, valor) VALUES (14, 200000);
+COMMIT;     -- o ROLLBACK si algo falló
+```
+
+#### Las cuatro familias NoSQL
+| Familia | Ejemplo | Buena para |
+|---|---|---|
+| Documentos | MongoDB | registros con estructura variable |
+| Clave-valor | Redis, DynamoDB | caché, sesiones, lecturas rapidísimas |
+| Columnas anchas | Cassandra | escrituras masivas, sensores |
+| Grafos | Neo4j | relaciones: proteínas, contactos, fraude |
+
+Y una quinta que creció mucho: bases **vectoriales**, para búsqueda por significado (semana 19).
+
+#### PostgreSQL con JSON, el punto medio
+```sql
+CREATE TABLE examenes (
+  id SERIAL PRIMARY KEY,
+  paciente_id INT REFERENCES pacientes(id),
+  fecha DATE NOT NULL,
+  resultado JSONB
+);
+SELECT paciente_id, (resultado->>'creatinina')::numeric AS creatinina
+FROM examenes
+WHERE resultado @> '{"equipo": "Cobas"}';
+CREATE INDEX ON examenes USING GIN (resultado);
+```
+Lo fijo en columnas, lo variable en JSONB, y además conservas JOIN y transacciones. `->` devuelve JSON, `->>` devuelve texto.
+
+#### Casos reales resueltos
+- **Historia clínica**: relacional. Muchas relaciones, auditoría, exactitud. Los formularios variables, en JSONB.
+- **Datos de secuenciación**: los FASTQ **no van en ninguna base**: van a S3. En la base, los metadatos.
+- **Catálogo con atributos distintos por producto**: documentos o JSONB.
+- **Carrito y sesiones de usuario**: clave-valor.
+
+#### CAP sin exagerar
+Mientras la red funciona, puedes tener consistencia y disponibilidad. CAP solo obliga a elegir **cuando se corta** la comunicación. Bancos y dosis de medicamentos eligen consistencia. El contador de "me gusta" elige disponibilidad.
+
+### Errores comunes
+- **"NoSQL es más rápido".** ¿Para qué consulta? Con índices, PostgreSQL responde en milisegundos.
+- **"NoSQL no tiene transacciones".** MongoDB sí, desde 2018.
+- **Elegir por moda.** Di qué lecturas y escrituras tendrás, y con qué volumen.
+- **Responder solo una opción en la entrevista.** Di cuándo cambiarías de opinión.
+
 ### Ejercicios
 
 **Ejercicio.** Elige y justifica: (a) facturación; (b) lecturas de 5.000 sensores por segundo; (c) metadatos de experimentos con campos distintos según el protocolo.
@@ -5153,6 +9600,10 @@ Respuesta de entrevista, en 40 segundos:
 **Ejercicio.** Explica CAP con un ejemplo de dos sedes de una clínica que pierden la conexión.
 
 **Solución.** Si la sede B sigue mostrando la historia aunque no sepa los últimos cambios de A, elige **disponibilidad**. Si se niega a mostrarla hasta reconectarse, elige **consistencia**. Para dosis de medicamentos, lo segundo es más seguro; para el directorio telefónico, lo primero.
+
+**Ejercicio.** Te piden guardar mensajes de alarma de 200 máquinas de diálisis, 1 por segundo cada una, y consultar "las alarmas de la máquina X en la última hora". ¿Qué propones?
+
+**Solución.** Son 17 millones de registros al día, siempre escritos y leídos igual: por máquina y tiempo. Opciones: TimescaleDB (extensión de PostgreSQL para series de tiempo) si el equipo ya sabe SQL, o DynamoDB con la máquina como clave y la hora como orden. Y pasar lo antiguo a S3 en Parquet para análisis.
 
 ### Pasos de hoy
 - [ ] Estudia la lección y resuelve los ejercicios.
@@ -5211,6 +9662,40 @@ LIMIT 10;
 ```
 Compara el estimado de esta consulta con el de `SELECT *` sobre la misma tabla.
 
+### Más a fondo
+#### Por qué es tan rápido
+Los datos viven en un almacenamiento repartido (Colossus) y el cómputo en miles de máquinas aparte. Una consulta usa **slots** (trabajadores) que se piden y se devuelven en segundos. Como están separados, guardas 10 TB sin pagar por computadores apagados. Snowflake y Redshift Serverless siguen la misma idea.
+
+#### Partición y agrupamiento
+```sql
+CREATE TABLE clinica.sesiones
+PARTITION BY DATE(fecha)
+CLUSTER BY sede, paciente_id
+AS SELECT * FROM clinica.sesiones_crudo;
+```
+- **Partición**: divide por día. Filtrar `fecha` lee solo esos días.
+- **Clustering**: ordena **dentro** de cada partición. Filtrar por sede salta bloques.
+
+Partición primero, por fecha; clustering por las columnas que más filtras. Puedes exigir el filtro con `OPTIONS (require_partition_filter = TRUE)`: así nadie lee 5 años por accidente.
+
+#### Cuánto cuesta
+Cerca de 6.25 USD por TB leído, con el primer TB de cada mes gratis. Guardar: 10 GB gratis, luego unos 0.02 USD por GB al mes, y la mitad si no tocas la tabla en 90 días. Antes de ejecutar, la consola te dice cuánto leerá; con `bq query --dry_run` lo ves en la terminal. Si repites la misma consulta y los datos no cambiaron, sale de **caché** y es gratis.
+
+#### Conjuntos públicos que te sirven
+- `bigquery-public-data.human_genome_variants`: variantes de 1000 Genomas.
+- `bigquery-public-data.covid19_open_data`: serie mundial, incluida Colombia.
+- `bigquery-public-data.google_analytics_sample`: comercio electrónico, muy usado en pruebas técnicas.
+- `isb-cgc`: datos de cáncer del TCGA, preparados para investigación.
+
+#### Límites del sandbox
+Sin tarjeta tienes 10 GB de almacenamiento y 1 TB de consultas al mes. No permite `INSERT`, `UPDATE` ni `DELETE`, y todo vence a los 60 días. Para practicar SELECT sobra.
+
+### Errores comunes
+- **`SELECT *` "para mirar".** Usa la pestaña **Vista previa**: es gratis.
+- **Filtrar con función sobre la partición**: `WHERE FORMAT_DATE('%Y', fecha) = '2026'` puede leer todo. Usa un rango.
+- **Comillas simples en el nombre de la tabla.** Van comillas invertidas.
+- **Tabla particionada y olvidar el filtro.** Lee todas las particiones.
+
 ### Ejercicios
 
 **Ejercicio.** Una consulta lee 500 GB. Le agregas `LIMIT 10`. ¿Cuánto lee ahora?
@@ -5220,6 +9705,10 @@ Compara el estimado de esta consulta con el de `SELECT *` sobre la misma tabla.
 **Ejercicio.** ¿Qué dos cambios reducen más el costo de `SELECT * FROM ventas`?
 
 **Solución.** Pedir solo las columnas necesarias y filtrar por la columna de partición (normalmente la fecha).
+
+**Ejercicio.** Una tabla tiene 3 TB repartidos en 3 años y 30 columnas de tamaño parecido. Consultas 3 columnas de un mes. ¿Cuánto lees, aproximadamente, si está particionada por fecha?
+
+**Solución.** Un mes es 1/36 de 3 TB: unos 83 GB. Tres columnas de 30 es 1/10: unos **8.3 GB**. Sin partición y con `SELECT *` leerías 3 TB, 360 veces más.
 
 ### Pasos de hoy
 - [ ] Entra a BigQuery en modo sandbox con tu cuenta de Google (guía en español abajo).
@@ -5287,6 +9776,69 @@ SELECT id, alelo
 FROM `mi-proyecto.genomica.variantes`, UNNEST(alternos) AS alelo;
 ```
 
+### Más a fondo
+#### STRUCT y ARRAY, lo propio de BigQuery
+Un **STRUCT** es un grupo de campos dentro de una columna; un **ARRAY**, una lista. Juntos evitan muchas uniones:
+
+```sql
+WITH variantes AS (
+  SELECT 'rs334' AS id, 'chr11' AS cromosoma,
+         [STRUCT('T' AS alelo, 0.04 AS frecuencia),
+          STRUCT('C' AS alelo, 0.001 AS frecuencia)] AS alternos
+)
+SELECT v.id, a.alelo, a.frecuencia
+FROM variantes v, UNNEST(v.alternos) AS a
+WHERE a.frecuencia > 0.01;
+```
+La coma antes de `UNNEST` es un CROSS JOIN **de cada fila con su propia lista**. Una fila con lista vacía desaparece; para conservarla: `LEFT JOIN UNNEST(v.alternos) AS a`.
+
+Al revés, de filas a lista: `ARRAY_AGG(x ORDER BY fecha DESC LIMIT 1)[OFFSET(0)]` da el último valor de cada grupo, muy usado en lugar de ROW_NUMBER.
+
+En PostgreSQL existe `unnest()` para arreglos, y para JSON `jsonb_array_elements()`.
+
+#### Tabla de tipos
+| PostgreSQL | BigQuery |
+|---|---|
+| `INTEGER`, `BIGINT` | `INT64` |
+| `NUMERIC` | `NUMERIC`, `BIGNUMERIC` |
+| `DOUBLE PRECISION` | `FLOAT64` |
+| `VARCHAR`, `TEXT` | `STRING` |
+| `TIMESTAMPTZ` | `TIMESTAMP` |
+| `TIMESTAMP` | `DATETIME` |
+| `BOOLEAN` | `BOOL` |
+
+Ojo con las dos de tiempo: los nombres están cruzados.
+
+#### Más traducciones
+| PostgreSQL | BigQuery |
+|---|---|
+| `f + INTERVAL '7 days'` | `DATE_ADD(f, INTERVAL 7 DAY)` |
+| `TO_CHAR(f, 'YYYY-MM')` | `FORMAT_DATE('%Y-%m', f)` |
+| `EXTRACT(DOW FROM f)` (domingo 0) | `EXTRACT(DAYOFWEEK FROM f)` (domingo **1**) |
+| `x ILIKE '%ana%'` | `LOWER(x) LIKE '%ana%'` |
+| `STRING_AGG(x, ',')` | igual |
+| `COUNT(*) FILTER (WHERE c)` | `COUNTIF(c)` |
+| `generate_series` | `GENERATE_DATE_ARRAY` + `UNNEST` |
+| `5 / 2` da 2 | `5 / 2` da **2.5** (`DIV(5, 2)` da 2) |
+
+La última cambia resultados sin dar error. Es la primera que hay que revisar.
+
+#### Plan de migración de una consulta
+1. Guarda el resultado original.
+2. Traduce tipos y fechas.
+3. Compara: número de filas, suma de cada columna numérica y `EXCEPT DISTINCT` en los dos sentidos.
+4. Recién entonces optimiza: columnas, partición, clustering.
+5. Escribe la tabla de diferencias en el README.
+
+#### Escanear menos datos
+BigQuery cobra por los bytes que **lee**, no por las filas que devuelve. Por eso `LIMIT 10` no abarata nada. Lo que sí: pedir solo las columnas que usas en vez de `SELECT *`, filtrar por la columna de partición, y mirar el cálculo que aparece arriba a la derecha **antes** de ejecutar. Para acostumbrarte, anota los bytes de tu consulta antes y después de optimizarla.
+
+### Errores comunes
+- **Suponer que `/` se comporta igual.**
+- **`DATE_DIFF` con el orden invertido.** Primero va la fecha final.
+- **Comparar decimales con igualdad exacta** entre motores. Redondea a 6 antes.
+- **`UNNEST` que quita filas** con lista vacía sin que lo notes.
+
 ### Ejercicios
 
 **Ejercicio.** Traduce a BigQuery: `SELECT DATE_TRUNC('month', fecha) AS mes, SUM(costo)/NULLIF(COUNT(ktv),0) FROM sesiones GROUP BY 1`
@@ -5302,6 +9854,10 @@ GROUP BY mes;
 **Ejercicio.** ¿Cómo compruebas que la versión migrada está bien?
 
 **Solución.** Comparo número de filas y totales principales en los dos motores sobre los mismos datos, reviso los NULL y las fechas de borde, y miro algunos casos uno por uno.
+
+**Ejercicio.** Traduce a BigQuery: `SELECT EXTRACT(DOW FROM fecha) AS dia, COUNT(*) FILTER (WHERE ktv < 1.2) FROM sesiones GROUP BY 1`, conservando domingo = 0.
+
+**Solución.** ``SELECT EXTRACT(DAYOFWEEK FROM fecha) - 1 AS dia, COUNTIF(ktv < 1.2) FROM `proy.clinica.sesiones` GROUP BY 1``
 
 ### Pasos de hoy
 - [ ] Descarga los CSV de la pestaña *Practicar* y súbelos a tu sandbox.
@@ -5355,6 +9911,32 @@ En el CV van solo los dos primeros.
 
 La columna **Prueba** es lo que muestras en una entrevista.
 
+### Más a fondo
+#### Tu examen de mitad de camino
+En **Repasar, Exámenes** haz el **examen del mes 1, del 2 y del 3**. Es la forma honesta de llenar tu tabla de autoevaluación:
+
+| Resultado | Qué significa | Qué haces |
+|---|---|---|
+| 80% o más | lo dominas | sigue, con tarjetas |
+| 60 a 79% | lo entiendes a medias | repite las sesiones que la página te marque |
+| menos de 60% | se olvidó | una sesión de repaso completa antes del mes 4 |
+
+Mira también **Tu dominio**: te muestra por semana qué falta.
+
+#### Mantener SQL vivo en 10 minutos
+Un ejercicio al día, antes de empezar la sesión. Rota: lunes JOIN, martes ventanas, miércoles fechas, jueves CTE, viernes uno que hayas fallado. En Practicar están todos y se corrigen solos.
+
+#### Revisión del portafolio, con lupa
+Para cada repositorio fijado: ¿el README empieza por los hallazgos?, ¿hay una imagen?, ¿el enlace funciona?, ¿lo podrías explicar en 2 minutos sin mirar? Un proyecto que no puedes explicar **resta**: quítalo de los fijados.
+
+#### Ajustar el rumbo
+Mira 10 ofertas reales y anota qué piden. Si una herramienta aparece en 7 de 10 y no la dominas, dale prioridad en el tiempo libre. Si algo que estudiaste no aparece en ninguna, déjalo descansar.
+
+### Errores comunes
+- **Saltarte el repaso para "avanzar".** Lo que no repasas en un mes se pierde casi todo.
+- **Medirte por sesiones hechas** y no por lo que puedes hacer sin mirar.
+- **Compararte con alguien que lleva 5 años.** Compárate con tu yo de la semana 1.
+
 ### Pasos de hoy
 - [ ] Haz un repaso completo de tarjetas en la pestaña *Repasar*.
 - [ ] Resuelve 3 problemas de SQL sin mirar apuntes (repite los del día 1.5).
@@ -5373,6 +9955,82 @@ La columna **Prueba** es lo que muestras en una entrevista.
 
 - **¿Qué temas van en el CV?**
   Los que puedes hacer o enseñar, con una prueba que los respalde.
+
+
+## Examen de la semana 12
+
+1. Un paciente tiene miles de mediciones. ¿Cómo las modelas en MongoDB?
+   - a) En un arreglo dentro del paciente
+   - b) En el campo `_id`
+   - c) En un documento por año sin id
+   - d) En otra colección, con el id del paciente
+
+2. ¿Qué agrega BSON frente a JSON?
+   - a) Comentarios
+   - b) Relaciones entre tablas
+   - c) Cifrado
+   - d) Tipos como fecha, entero, decimal y ObjectId
+
+3. ¿Qué hace `{ edad: { $gte: 60, $lt: 80 } }`?
+   - a) Trae mayores de 60 o menores de 80
+   - b) Trae edades de 60 a 79
+   - c) Trae edades de 61 a 80
+   - d) Da error por repetir el campo
+
+4. ¿Para qué sirve `$unwind`?
+   - a) Ordena los documentos
+   - b) Convierte cada elemento de un arreglo en un documento
+   - c) Une dos colecciones
+   - d) Borra campos
+
+5. ¿Qué garantiza la atomicidad?
+   - a) Que los datos no se pierdan al irse la luz
+   - b) Que la transacción se cumpla completa o no se cumpla
+   - c) Que la consulta sea rápida
+   - d) Que dos usuarios no se pisen
+
+6. ¿Dónde guardas archivos FASTQ de 20 GB?
+   - a) En almacenamiento de objetos como S3, y los metadatos en una base
+   - b) En MongoDB
+   - c) En una columna de PostgreSQL
+   - d) En Redis
+
+7. ¿Qué reduce el costo de una consulta en BigQuery?
+   - a) Usar comillas invertidas
+   - b) Pedir menos columnas y filtrar por la partición
+   - c) Agregar `LIMIT 10`
+   - d) Ejecutarla de noche
+
+8. ¿Qué diferencia hay entre particionar y agrupar (clustering)?
+   - a) Son lo mismo
+   - b) El clustering divide en tablas distintas
+   - c) La partición solo sirve para texto
+   - d) La partición divide por fecha; el clustering ordena dentro de cada parte
+
+9. `5 / 2` da 2 en PostgreSQL. ¿Y en BigQuery?
+   - a) 2
+   - b) Error
+   - c) 2.5
+   - d) 3
+
+10. ¿Qué hace `QUALIFY`?
+   - a) Agrupa por varias columnas
+   - b) Filtra por el resultado de una función de ventana
+   - c) Abre un arreglo
+   - d) Convierte tipos
+
+**Respuestas**
+
+- 1d: Un arreglo que crece sin fin llega al límite de 16 MB.
+- 2d: Además es binario, más rápido de recorrer.
+- 3b: Las dos condiciones se cumplen a la vez sobre el mismo campo.
+- 4b: Es el paso previo para agrupar lo que está dentro de un arreglo.
+- 5b: Las otras son durabilidad y aislamiento.
+- 6a: Las bases no están hechas para archivos enormes.
+- 7b: LIMIT recorta el resultado, no lo que se lee.
+- 8d: Se usan juntas.
+- 9c: Cambia el resultado sin avisar. Para la división entera se usa `DIV`.
+- 10b: Ahorra la CTE que necesitas en PostgreSQL.
 
 
 # Semana 13: Machine Learning: fundamentos sólidos
@@ -5421,6 +10079,55 @@ print("Sin fuga:", cross_val_score(modelo, X, y, cv=5).mean().round(2))
 ```
 El modelo "con fuga" parece muy bueno prediciendo ruido. Este error ha aparecido en artículos publicados.
 
+### Más a fondo
+#### Tres formas de escalar
+| Escalador | Qué hace | Cuándo |
+|---|---|---|
+| `StandardScaler` | media 0, desviación 1 | por defecto |
+| `MinMaxScaler` | todo entre 0 y 1 | redes neuronales, imágenes |
+| `RobustScaler` | usa mediana y rango intercuartílico | hay valores extremos |
+
+Un solo valor extremo arruina `MinMaxScaler`: con edades de 20 a 90 y un error de 900, todos los reales quedan apretados entre 0 y 0.08.
+
+#### Categorías: tres opciones
+| Técnica | Resultado | Riesgo |
+|---|---|---|
+| Ordinal | leve 0, moderado 1, grave 2 | si no hay orden real, inventas uno |
+| One-hot | una columna por categoría | muchas columnas si hay muchas categorías |
+| Codificación por objetivo | cada ciudad se cambia por la tasa promedio de complicación de esa ciudad | **fuga** si la calculas con la misma fila que predices |
+
+`TargetEncoder` de scikit-learn hace la tercera con validación cruzada por dentro, así evita la fuga.
+
+#### Sacarle jugo a una fecha
+```python
+import pandas as pd, numpy as np
+f = pd.to_datetime(pd.Series(["2026-01-05", "2026-03-28", "2026-12-31"]))
+print(pd.DataFrame({"mes": f.dt.month, "dia_semana": f.dt.day_of_week, "fin_de_semana": f.dt.day_of_week >= 5,
+    "mes_sen": np.sin(2*np.pi*f.dt.month/12).round(2), "mes_cos": np.cos(2*np.pi*f.dt.month/12).round(2)}))
+```
+¿Para qué el seno y el coseno? Diciembre (12) y enero (1) son vecinos, pero como números están lejísimos. En un círculo quedan juntos.
+
+Otras variables útiles: días desde la última sesión, promedio de las últimas 3, diferencia con el valor anterior. Todas usan solo el **pasado** de cada paciente.
+
+#### Corregir asimetría
+`np.log1p(x)` sirve con ceros. **Box-Cox** busca solo la mejor transformación, pero exige valores positivos; **Yeo-Johnson** acepta ceros y negativos. Las dos están en `PowerTransformer`. En genómica se queda el logaritmo, porque su resultado se interpreta: una unidad es el doble.
+
+#### Tres formas de tratar los nulos
+| Forma | Cuándo |
+|---|---|
+| Imputación simple: mediana o categoría más común | faltan pocos y al azar |
+| Imputación por grupo: mediana de su sede o de su sexo | los grupos son muy distintos |
+| Indicador: una columna que dice "faltaba" | el hecho de faltar informa algo |
+
+#### Variables derivadas que casi siempre ayudan
+**Razones** (peso perdido / peso inicial), **diferencias** (valor de hoy menos el de la sesión anterior), **resúmenes por persona** (promedio de sus últimas 5 sesiones) y **partes de la fecha** (día de la semana, mes). Cada una debe poder calcularse con lo que se sabía **antes** del momento que predices.
+
+### Errores comunes
+- **`fit_transform` sobre la prueba.** En la prueba va solo `transform`.
+- **Rellenar nulos con 0.** Un Kt/V de 0 es imposible, y el modelo aprende de él.
+- **`pd.get_dummies` en entrenamiento y prueba por separado.** Salen columnas distintas. Usa `OneHotEncoder(handle_unknown="ignore")`.
+- **Dejar el código del paciente como variable.** El modelo memoriza personas.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Hay fuga? (a) escalar con todos los datos y luego separar; (b) calcular la edad a partir de la fecha de nacimiento; (c) predecir mortalidad usando "fecha del certificado de defunción".
@@ -5434,6 +10141,17 @@ El modelo "con fuga" parece muy bueno prediciendo ruido. Este error ha aparecido
 **Ejercicio.** La variable "ciudad" tiene 900 valores. ¿Qué problema trae one-hot y qué alternativa usas?
 
 **Solución.** Crea 900 columnas casi vacías. Alternativas: agrupar las poco frecuentes en "otras", usar el departamento, o *target encoding* calculado solo con el entrenamiento.
+
+**Ejercicio.** Escribe `escalar(entreno, prueba)` con NumPy: estandariza las dos matrices usando media y desviación **solo del entrenamiento**. Si una columna es constante, no debe dividir entre cero: déjala en 0.
+
+**Solución.** 
+```python
+import numpy as np
+def escalar(entreno, prueba):
+    m, s = entreno.mean(axis=0), entreno.std(axis=0)
+    s = np.where(s == 0, 1, s)              # evita dividir entre cero
+    return (entreno - m) / s, (prueba - m) / s
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia 3000 genes por 50. ¿Qué pasa con la fuga?
@@ -5506,6 +10224,43 @@ print(f"Logística    {log.score(Xe,ye):.3f}    {log.score(Xp,yp):.3f}")
 ```
 El árbol sin límite llega a 1.000 en entrenamiento: memorizó. El modelo sencillo generaliza mejor.
 
+### Más a fondo
+#### Regresión lineal como modelo de predicción
+Busca la recta que hace mínima la suma de los errores al cuadrado. En aprendizaje automático la usas para **predecir** y como línea base de todo problema numérico.
+
+```python
+from sklearn.datasets import load_diabetes
+from sklearn.linear_model import LinearRegression
+from sklearn.model_selection import cross_val_score
+X, y = load_diabetes(return_X_y=True)
+r2 = cross_val_score(LinearRegression(), X, y, cv=5, scoring="r2")
+mae = -cross_val_score(LinearRegression(), X, y, cv=5, scoring="neg_mean_absolute_error")
+print("R2:", r2.mean().round(2), " error medio:", mae.mean().round(1), " rango de y:", y.min(), "a", y.max())
+```
+
+#### Cómo decide un árbol
+En cada paso prueba miles de cortes y se queda con el que deja los grupos **más puros**. La pureza se mide con:
+
+- **Gini** = 1 menos la suma de las proporciones al cuadrado. Grupo puro: 0. Mitad y mitad: 0.5.
+- **Entropía**: la misma idea, medida en bits. Puro: 0. Mitad y mitad: 1.
+
+Ejemplo: 10 pacientes, 5 enfermos. Gini = 1 - (0.5² + 0.5²) = 0.5. Un corte deja 4 enfermos de 4 a un lado (Gini 0) y 1 de 6 al otro (Gini 0.28). Promedio según tamaño: 0.4×0 + 0.6×0.28 = **0.17**. Bajó de 0.5 a 0.17: buen corte. En la práctica, Gini y entropía dan casi lo mismo.
+
+#### Sesgo y varianza, con dardos
+- **Mucho sesgo**: todos los dardos juntos, lejos del centro. El modelo es muy simple.
+- **Mucha varianza**: dardos regados. El modelo cambia mucho si cambian los datos.
+
+Hacer el modelo más complejo baja el sesgo y sube la varianza. Buscas el punto medio, y lo encuentras con validación cruzada.
+
+#### Parámetro no es hiperparámetro
+Los **parámetros** los aprende el modelo (coeficientes, cortes). Los **hiperparámetros** los eliges tú antes (`max_depth`, `C`). Un árbol se frena con `max_depth`, `min_samples_leaf` o la poda `ccp_alpha`.
+
+### Errores comunes
+- **"El OR es 2, entonces el riesgo se duplica".** Se duplican las odds. Si el evento es raro (menos de 10%) se parecen; si es común, no.
+- **Comparar coeficientes sin escalar.** Uno está en gramos y otro en años.
+- **Reportar solo el resultado en entrenamiento.** No dice nada.
+- **`max_depth=None` en un árbol suelto.** Memoriza siempre.
+
 ### Ejercicios
 
 **Ejercicio.** Entrenamiento 0.99, prueba 0.71. ¿Qué pasa y qué tres cosas intentas?
@@ -5519,6 +10274,21 @@ El árbol sin límite llega a 1.000 en entrenamiento: memorizó. El modelo senci
 **Ejercicio.** Entrenamiento 0.62, prueba 0.61. ¿Sobreajuste?
 
 **Solución.** No: subajuste (o el problema es difícil). Hacen falta mejores variables o un modelo más flexible.
+
+**Ejercicio.** Escribe `gini(etiquetas)` que reciba una lista y devuelva la impureza de Gini, y `gini_corte(izq, der)` con el promedio ponderado por tamaño.
+
+**Solución.** 
+```python
+from collections import Counter
+
+def gini(etiquetas):
+    n = len(etiquetas)
+    return 1 - sum((c / n) ** 2 for c in Counter(etiquetas).values())
+
+def gini_corte(izq, der):
+    n = len(izq) + len(der)
+    return len(izq) / n * gini(izq) + len(der) / n * gini(der)
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y agrega profundidades 3 y 6. ¿Dónde está el mejor punto?
@@ -5588,6 +10358,45 @@ for nombre, m in [("Decir siempre 'sano'", DummyClassifier()), ("Logística", Lo
 ```
 Mira la exactitud: casi igual en ambos. El recall cuenta la verdad.
 
+### Más a fondo
+#### Tres conjuntos, no dos
+| Conjunto | Para | Cuántas veces lo miras |
+|---|---|---|
+| **Entrenamiento** (60 a 80%) | aprender | siempre |
+| **Validación** | elegir modelo y ajustes | muchas |
+| **Prueba** | el número final | **una** |
+
+La validación cruzada reemplaza al segundo. La prueba queda guardada aparte. Si la miras diez veces y eliges el mejor resultado, ya no es una prueba: la usaste para entrenar tus decisiones.
+
+#### Curva ROC y curva precisión-recall
+Las dos mueven el umbral de 0 a 1 y dibujan lo que pasa.
+- **ROC**: sensibilidad contra falsos positivos. El área (AUC) es la probabilidad de que un enfermo al azar reciba más puntaje que un sano al azar. 0.5 es azar.
+- **Precisión-recall**: su línea base es la **proporción de positivos**. Con 2% de enfermos, 0.02 es azar, y 0.35 es bastante bueno.
+
+Con clases muy desbalanceadas, ROC se ve optimista: los falsos positivos se diluyen entre miles de sanos. Reporta las dos.
+
+#### Las otras métricas clínicas
+| Métrica | Pregunta |
+|---|---|
+| Especificidad = VN / (VN + FP) | de los sanos, ¿a cuántos dejé tranquilos? |
+| VPN = VN / (VN + FN) | si digo "sano", ¿acierto? |
+
+#### Métricas para predecir números
+| Métrica | Se lee | Nota |
+|---|---|---|
+| **MAE** | "me equivoco en promedio 4 minutos" | la más fácil de explicar |
+| **RMSE** | parecido, pero castiga los errores grandes | si es mucho mayor que el MAE, hay errores enormes |
+| **R²** | parte de la variación explicada | 1 perfecto; 0 igual que decir el promedio; **puede ser negativo** |
+
+#### ¿Las probabilidades son ciertas?
+Un modelo **calibrado**: de los pacientes a los que les dio 30%, cerca de 30 de cada 100 tuvieron el evento. Se revisa con `calibration_curve` y se resume con el puntaje de Brier (menos es mejor). En salud importa tanto como el AUC, porque la decisión usa el número.
+
+### Errores comunes
+- **Usar `accuracy` con 5% de positivos.** Decir siempre "no" da 95%.
+- **Reportar 5 decimales** con 60 muestras. Da media y desviación, con dos.
+- **Barajar datos con fecha.** Predices el pasado con el futuro. Usa `TimeSeriesSplit`.
+- **Llamar "prueba" al conjunto con que elegiste los ajustes.**
+
 ### Ejercicios
 
 **Ejercicio.** 100 pacientes: 10 enfermos. El modelo señala 12, de los cuales 8 lo son. Calcula recall, precisión y exactitud.
@@ -5601,6 +10410,21 @@ Mira la exactitud: casi igual en ambos. El recall cuenta la verdad.
 **Ejercicio.** ROC-AUC de 0.93 y average precision de 0.35 con 2% de positivos. ¿Cuál cuenta mejor la historia?
 
 **Solución.** La segunda. Con clases muy desbalanceadas, ROC-AUC se ve optimista porque hay muchísimos negativos fáciles.
+
+**Ejercicio.** Escribe `metricas(real, pred)` sin scikit-learn. Recibe dos listas de 0 y 1 y devuelve un diccionario con `recall`, `precision`, `especificidad` y `f1`, redondeados a 3. Si un denominador es 0, devuelve 0.0.
+
+**Solución.** 
+```python
+def metricas(real, pred):
+    pares = list(zip(real, pred))
+    vp, fp = pares.count((1, 1)), pares.count((0, 1))
+    fn, vn = pares.count((1, 0)), pares.count((0, 0))
+    div = lambda a, b: a / b if b else 0.0
+    rec, pre = div(vp, vp + fn), div(vp, vp + fp)
+    return {"recall": round(rec, 3), "precision": round(pre, 3),
+            "especificidad": round(div(vn, vn + fp), 3),
+            "f1": round(div(2 * pre * rec, pre + rec), 3)}
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y haz el ejercicio 1 en papel, sin mirar.
@@ -5665,6 +10489,51 @@ for u in (.5, .3, .2, .1, .05):
 ```
 Al bajar el umbral sube el recall y baja la precisión. No hay umbral perfecto: hay uno **adecuado para tu caso**.
 
+### Más a fondo
+#### Las tres formas de remuestrear
+| | Qué hace | A favor | En contra |
+|---|---|---|---|
+| **Submuestreo** | quita casos de la mayoría | rápido con millones de filas | tiras información |
+| **Sobremuestreo** | repite casos de la minoría | simple | memoriza los repetidos |
+| **SMOTE** | inventa casos entre dos vecinos reales | más variedad | puede inventar en zonas de la otra clase |
+
+Los tres viven en `imbalanced-learn`. Usa **su** pipeline, que solo remuestrea al entrenar:
+```python
+from imblearn.pipeline import make_pipeline
+from imblearn.over_sampling import SMOTE
+modelo = make_pipeline(StandardScaler(), SMOTE(random_state=0), LogisticRegression())
+```
+
+#### Umbral según costos
+Si perder un enfermo cuesta 20 veces lo que cuesta una falsa alarma, el umbral que menos cuesta es:
+
+**costo de falsa alarma / (costo de falsa alarma + costo de perder un caso)** = 1 / (1 + 20) = **0.048**
+
+Es decir, avisar desde 5% de riesgo. Solo vale si las probabilidades están calibradas. Conversa los costos con el equipo clínico: no es una decisión del programador.
+
+#### Capacidad real
+A veces manda otra cosa: la enfermera puede revisar 15 pacientes al día. Entonces no eliges umbral: ordenas por riesgo y tomas los 15 primeros. La métrica es **precisión en los 15 primeros** (*precision at k*).
+
+#### Verlo en datos
+```python
+import numpy as np
+from sklearn.datasets import make_classification
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+X, y = make_classification(6000, 10, n_informative=4, weights=[.95], flip_y=.02, random_state=1)
+Xe, Xp, ye, yp = train_test_split(X, y, stratify=y, random_state=1)
+for peso in (None, "balanced"):
+    p = LogisticRegression(class_weight=peso).fit(Xe, ye).predict_proba(Xp)[:, 1]
+    print(f"peso={peso}: riesgo promedio que predice {p.mean():.3f} | real {yp.mean():.3f}")
+```
+Mira el segundo: con pesos, el modelo cree que hay muchos más enfermos de los que hay. Detecta más, pero su probabilidad ya **no es el riesgo real**.
+
+### Errores comunes
+- **Remuestrear antes de separar.** El mismo caso, o su copia, queda en los dos lados.
+- **Evaluar sobre datos balanceados.** En la vida real no lo están: la prueba conserva la proporción original.
+- **Combinar SMOTE y `class_weight`.** Corriges dos veces.
+- **Dejar 0.5 sin pensarlo.**
+
 ### Ejercicios
 
 **Ejercicio.** En el ejemplo, ¿qué umbral elegirías para un tamizaje, donde después viene un examen barato que confirma?
@@ -5678,6 +10547,19 @@ Al bajar el umbral sube el recall y baja la precisión. No hay umbral perfecto: 
 **Ejercicio.** ¿El umbral se elige mirando el conjunto de prueba?
 
 **Solución.** No. Se elige con validación, y la prueba se usa una sola vez al final.
+
+**Ejercicio.** Escribe `mejor_umbral(prob, real, costo_fn, costo_fp)`. Prueba los umbrales de 0.01 a 0.99 de a 0.01 y devuelve el que cuesta menos (si hay empate, el menor). Se avisa cuando `prob >= umbral`.
+
+**Solución.** 
+```python
+import numpy as np
+def mejor_umbral(prob, real, costo_fn, costo_fp):
+    prob, real = np.asarray(prob), np.asarray(real)
+    umbrales = np.round(np.arange(.01, 1, .01), 2)
+    costos = [costo_fn * ((prob < u) & (real == 1)).sum() +
+              costo_fp * ((prob >= u) & (real == 0)).sum() for u in umbrales]
+    return float(umbrales[int(np.argmin(costos))])
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y agrega `class_weight="balanced"`. Compara con mover el umbral.
@@ -5747,6 +10629,39 @@ for C in (.02, .05, .1, .5, 5):
 ```
 Más variables no significa mejor modelo. Para una regresión logística con L1, la opción cambió de nombre: `penalty="l1"` en versiones anteriores a la 1.8 y `l1_ratio=1` desde la 1.8.
 
+### Más a fondo
+#### La maldición de la dimensionalidad
+Con más variables, los puntos quedan cada vez más solos: todos están lejos de todos. Un modelo por distancias (k-vecinos) deja de funcionar, y cualquier modelo encuentra separaciones perfectas por casualidad.
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+rng = np.random.default_rng(0); y = np.repeat([0, 1], 20)
+for p in (2, 10, 40, 200):
+    X = rng.normal(size=(40, p))                    # puro azar
+    print(p, "variables: acierto en entrenamiento", LogisticRegression(max_iter=5000).fit(X, y).score(X, y))
+```
+40 pacientes, datos **sin ninguna señal** y con suficientes variables separa al 100%. Es la razón de todo lo que estudias hoy.
+
+#### RFE paso a paso
+**Eliminación recursiva**: entrena con todas, quita la que menos pesa, repite hasta quedarse con k. `RFECV` además elige k con validación cruzada. Con 20.000 genes es lento: primero un filtro que deje 500, después RFE.
+
+#### Medir la multicolinealidad
+- **Correlación** entre pares: mira los de más de 0.9.
+- **VIF**: cuánto se explica una variable con las demás. Más de 5 llama la atención; más de 10 es un problema **si quieres interpretar** coeficientes. Para solo predecir importa poco.
+
+#### ¿Qué genes son estables?
+Repite la selección 100 veces con el 80% de las muestras y cuenta cuántas veces sale cada gen. Uno que sale 95 veces es creíble; uno que sale 12, ruido. Se llama **selección por estabilidad** y es lo que más convence a un revisor.
+
+#### Panel pequeño, modelo final
+Si harás un kit de 10 genes, dos cosas más: valida en **otra cohorte** (otro hospital, otra plataforma) y compara contra 10 genes al azar. En cáncer, paneles al azar a veces predicen sorprendentemente bien.
+
+### Errores comunes
+- **Elegir genes con todos los datos y luego validar.** Es la fuga más común en artículos de genómica.
+- **"El gen no salió, entonces no participa".** Pudo quedar fuera por tener un gemelo.
+- **LASSO sin escalar.** Penaliza por unidad, no por importancia.
+- **Presentar solo la lista de genes** sin decir qué tan estable es.
+
 ### Ejercicios
 
 **Ejercicio.** Corres LASSO dos veces con muestras distintas y elige genes distintos. ¿Qué concluyes?
@@ -5756,6 +10671,17 @@ Más variables no significa mejor modelo. Para una regresión logística con L1,
 **Ejercicio.** ¿L1 o L2? (a) quieres un panel de 10 genes para un kit; (b) solo quieres la mejor predicción y sospechas que muchos genes aportan un poco.
 
 **Solución.** (a) L1, porque deja pocos. (b) L2, porque conserva todos con peso pequeño.
+
+**Ejercicio.** Escribe `estables(selecciones, minimo)`: recibe una lista de listas de genes (una por repetición) y devuelve los que aparecen en al menos esa **proporción** de repeticiones, ordenados de más a menos frecuente y, si empatan, por nombre.
+
+**Solución.** 
+```python
+from collections import Counter
+def estables(selecciones, minimo=0.8):
+    c = Counter(g for s in selecciones for g in set(s))
+    n = len(selecciones)
+    return sorted((g for g, k in c.items() if k / n >= minimo), key=lambda g: (-c[g], g))
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y mira cómo cambia el número de genes con C.
@@ -5821,6 +10747,37 @@ m.fit(tr[num+cat], tr["Survived"])
 pd.DataFrame({"PassengerId": te.PassengerId, "Survived": m.predict(te[num+cat])}).to_csv("submission.csv", index=False)
 ```
 
+### Más a fondo
+#### Titanic paso a paso, sin perderte
+1. **Entrar**: en Kaggle, *Titanic, Code, New Notebook*. Los datos ya están en `/kaggle/input/titanic/`.
+2. **Mirar** 10 minutos: `train.info()`, `train.isna().mean()`, supervivencia por sexo y por clase.
+3. **Enviar** la línea base del ejemplo. Queda cerca de 0.77.
+4. **Una idea a la vez**, medida con validación cruzada:
+
+| Idea | De dónde sale |
+|---|---|
+| Título (Mr, Mrs, Master) | del nombre, con `str.extract(r",\s*([^.]+)\.")` |
+| Tamaño de la familia | `SibSp + Parch + 1` |
+| Viaja solo | tamaño igual a 1 |
+| Falta la cabina | `Cabin.isna()`: el hueco también informa |
+
+5. **Escribir** la conclusión y publicar el notebook.
+
+#### ¿Hasta dónde llegar?
+0.78 a 0.80 es un resultado honesto. Los 1.00 de la tabla buscaron la lista real de sobrevivientes: no es ciencia de datos.
+
+#### Mejor que Titanic para ti
+Cuando termines, busca un conjunto de salud: *Stroke Prediction*, *Heart Failure* o *Breast Cancer Wisconsin*. Un notebook sobre salud escrito por alguien que ha trabajado en una clínica vale más que el número 5.000 de Titanic.
+
+#### Tu notebook en 6 títulos
+La pregunta. Los datos y sus problemas. Lo que encontré explorando. El modelo y cómo lo medí. Lo que **no** funcionó. Qué haría con más tiempo.
+
+### Errores comunes
+- **Copiar el notebook ganador.** Se nota y no aprendes.
+- **Ajustar mirando la tabla pública.** Subes ahí y caes en la privada.
+- **50 gráficos sin una conclusión.**
+- **Pasar 3 semanas en Titanic.** Dos sesiones bastan.
+
 ### Pasos de hoy
 - [ ] Crea tu cuenta en Kaggle, entra a Titanic y envía la línea base.
 - [ ] Haz 2 mejoras y anota cuánto cambió la validación con cada una.
@@ -5842,6 +10799,82 @@ pd.DataFrame({"PassengerId": te.PassengerId, "Survived": m.predict(te[num+cat])}
 
 - **¿En qué confías más: la tabla pública o tu validación cruzada?**
   En tu validación cruzada.
+
+
+## Examen de la semana 13
+
+1. ¿Cuál de estas es fuga de datos?
+   - a) Calcular la edad con la fecha de nacimiento
+   - b) Usar validación cruzada
+   - c) Escalar con todos los datos y después separar entrenamiento y prueba
+   - d) Rellenar nulos dentro del pipeline
+
+2. Tienes valores extremos y quieres escalar sin que dominen. ¿Qué usas?
+   - a) MinMaxScaler
+   - b) RobustScaler
+   - c) Ninguno, da igual
+   - d) OneHotEncoder
+
+3. Entrenamiento 0.99 y prueba 0.72. ¿Qué ocurre?
+   - a) Buen ajuste
+   - b) Sobreajuste
+   - c) Subajuste
+   - d) Fuga de datos
+
+4. ¿Cuál es un hiperparámetro?
+   - a) La predicción
+   - b) La profundidad máxima del árbol
+   - c) El coeficiente de una regresión
+   - d) El corte que eligió el árbol
+
+5. De 20 enfermos detectaste 15. Señalaste 30 personas. ¿Cuál es el recall?
+   - a) 0.60
+   - b) 0.75
+   - c) 0.50
+   - d) 0.67
+
+6. ¿Cuántas veces deberías mirar el conjunto de prueba?
+   - a) Nunca
+   - b) Cinco, y promediar
+   - c) En cada ajuste
+   - d) Una, al final
+
+7. ¿Qué significa un R² negativo?
+   - a) Hay un error de cálculo
+   - b) Predice perfecto al revés
+   - c) La relación es inversa
+   - d) El modelo predice peor que usar siempre el promedio
+
+8. Perder un caso cuesta mucho más que una falsa alarma. ¿Qué haces con el umbral?
+   - a) Lo subes
+   - b) Lo bajas
+   - c) Lo quitas
+   - d) Lo dejas en 0.5
+
+9. ¿Qué hace L1 (LASSO) que no hace L2 (Ridge)?
+   - a) Aumenta los coeficientes
+   - b) Reparte el peso entre variables parecidas
+   - c) Lleva coeficientes a cero exacto y así selecciona variables
+   - d) Elimina filas
+
+10. Con 40 pacientes y 200 variables al azar, un modelo acierta 100% en entrenamiento. ¿Qué concluyes?
+   - a) Que el modelo está listo
+   - b) Nada: con tantas variables siempre encuentra una separación
+   - c) Que hay una señal fuerte
+   - d) Que faltan variables
+
+**Respuestas**
+
+- 1c: La media y la desviación ya contienen información de la prueba.
+- 2b: Usa mediana y rango intercuartílico, que casi no se mueven con extremos.
+- 3b: La distancia entre las dos es la señal.
+- 4b: Los hiperparámetros los eliges tú antes de entrenar.
+- 5b: 15 / 20. La precisión sería 15 / 30 = 0.50.
+- 6d: Si decides con él, deja de ser una prueba.
+- 7d: Fuera del entrenamiento es posible, y es una mala señal.
+- 8b: Con un umbral bajo detectas más casos, a cambio de más falsas alarmas.
+- 9c: Repartir es lo que hace Ridge.
+- 10b: Solo cuenta lo que pase con datos que no vio.
 
 
 # Semana 14: Machine Learning intermedio-avanzado
@@ -5892,6 +10925,51 @@ for n, m in modelos.items():
 ```
 Compara las diferencias con el ±: aquí el modelo más simple no se queda atrás.
 
+### Más a fondo
+#### ¿Por qué juntar modelos mediocres da uno bueno?
+Si 25 médicos aciertan 65% cada uno y opinan por separado, la mayoría acierta cerca de 94%. La clave es **por separado**: si todos se equivocan en lo mismo, votar no ayuda. Random Forest logra esa independencia dando a cada árbol filas y variables distintas.
+
+```python
+from math import comb
+p, n = .65, 25
+print("Mayoría de 25:", round(sum(comb(n, k) * p**k * (1-p)**(n-k) for k in range(13, 26)), 3))
+```
+
+#### Error fuera de la bolsa (OOB)
+Cada árbol deja fuera cerca del 37% de las filas. Con ellas se evalúa gratis: `RandomForestClassifier(oob_score=True)`. Es casi una validación cruzada sin costo.
+
+#### Boosting, los tres nombres
+| Librería | Destaca por |
+|---|---|
+| XGBoost | la más pedida en ofertas |
+| LightGBM | la más rápida con muchos datos |
+| CatBoost | categorías sin preparar nada |
+
+`HistGradientBoosting`, de scikit-learn, usa la misma idea que LightGBM y **acepta nulos** sin rellenar. Regla para ajustarlos: tasa baja (0.05), muchos árboles y **parada temprana**, que los detiene cuando la validación deja de mejorar.
+
+#### Kernels de una SVM
+| Kernel | Frontera | Cuándo |
+|---|---|---|
+| lineal | recta | muchas variables y pocas muestras (genómica) |
+| RBF | curva | pocas variables, relación no lineal |
+| polinomial | curva | casi nunca es la primera opción |
+
+`gamma` dice hasta dónde influye cada punto: alto, la frontera se enreda alrededor de cada uno y memoriza. `C` alto castiga cada error y también tiende a memorizar.
+
+#### Orden recomendado al empezar
+1. Predicción constante. 2. Logística. 3. Random Forest sin ajustar. 4. Boosting ajustado.
+
+Si el paso 4 no le gana al 2 por más que la desviación, te quedas con el 2.
+
+#### Los vectores de soporte
+La frontera de un SVM no depende de todos los datos: solo de los puntos que quedan justo en el borde, llamados **vectores de soporte**. Si borras cualquier otro punto, la frontera no se mueve. El **kernel** es el truco que compara los puntos como si estuvieran en un espacio con más dimensiones, donde una línea recta sí alcanza a separarlos, sin tener que calcular ese espacio.
+
+### Errores comunes
+- **Más árboles en Random Forest "para que aprenda más".** Desde cierto punto solo tarda más; no sobreajusta por eso. En boosting **sí**.
+- **SVM con 200.000 filas.** Puede tardar horas. Usa `LinearSVC` o boosting.
+- **Olvidar escalar para SVM.**
+- **Ajustar 8 parámetros a la vez.** Empieza por profundidad y tasa.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Por qué Random Forest usa un subconjunto de variables al azar en cada corte?
@@ -5901,6 +10979,19 @@ Compara las diferencias con el ±: aquí el modelo más simple no se queda atrá
 **Ejercicio.** Un modelo da AUC 0.912 ± 0.03 y otro 0.918 ± 0.03. ¿Cuál es mejor?
 
 **Solución.** No se puede afirmar: la diferencia es mucho menor que la variación. Elige por sencillez, velocidad o interpretabilidad.
+
+**Ejercicio.** Escribe `votar(predicciones)`: recibe una lista de listas (una por modelo, con etiquetas) y devuelve la etiqueta más votada para cada muestra. En empate gana la menor.
+
+**Solución.** 
+```python
+from collections import Counter
+def votar(predicciones):
+    salida = []
+    for votos in zip(*predicciones):                       # una tupla por muestra
+        c = Counter(votos)
+        salida.append(min(c, key=lambda e: (-c[e], e)))    # más votos; si empata, la menor
+    return salida
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia `max_depth` y `n_estimators`.
@@ -5968,6 +11059,47 @@ for k in range(2, 7):
 ```
 Los datos se crearon con 4 grupos, pero la silueta prefiere 3, porque dos están casi pegados. La métrica orienta; no decide por ti.
 
+### Más a fondo
+#### k-means por dentro
+1. Elige k centros al azar. 2. Asigna cada punto al más cercano. 3. Mueve cada centro al promedio de los suyos. 4. Repite hasta que nada cambie.
+
+Como el inicio es al azar, puede quedar en una mala solución: por eso `n_init=10` lo intenta diez veces.
+
+#### Cómo medir la distancia entre dos grupos
+En clustering jerárquico eliges el enlace (*linkage*):
+
+| Enlace | Distancia entre grupos | Efecto |
+|---|---|---|
+| `single` | entre los dos puntos más cercanos | cadenas largas |
+| `complete` | entre los dos más lejanos | grupos compactos |
+| `average` | promedio de todos los pares | intermedio; bueno con correlación |
+| `ward` | lo que menos aumenta la dispersión | grupos parejos; **solo** con distancia euclidiana |
+
+#### Dos distancias, dos preguntas
+```python
+import numpy as np
+from scipy.spatial.distance import euclidean, correlation
+a = np.array([1, 2, 3, 4]); b = a * 10; c = np.array([4, 3, 2, 1])
+print("a y b: euclidiana", round(euclidean(a, b), 1), "| correlación", round(correlation(a, b), 2))
+print("a y c: euclidiana", round(euclidean(a, c), 1), " | correlación", round(correlation(a, c), 2))
+```
+`a` y `b` suben juntos: son el mismo **patrón** a otra escala. Para la euclidiana están lejísimos; para la correlación son idénticos. Para genes casi siempre quieres lo segundo.
+
+#### Elegir los parámetros de DBSCAN
+`min_samples`: cerca del doble del número de variables. `eps`: calcula la distancia de cada punto a su k-ésimo vecino, ordénalas y busca el codo. **HDBSCAN** (está en scikit-learn) evita elegir `eps`.
+
+#### Evaluar sin conocer la respuesta
+Silueta, Davies-Bouldin (menos es mejor) y Calinski-Harabasz (más es mejor). Y si conoces las etiquetas reales, **ARI**: 1 es coincidencia perfecta, 0 es azar. Ninguna reemplaza la pregunta principal: ¿estos grupos significan algo para quien los va a usar?
+
+#### Caso de negocio
+**RFM** agrupa clientes por hace cuánto compraron, con qué frecuencia y cuánto gastan. Es el clustering que más piden en ofertas de análisis comercial, y el mismo código sirve para agrupar pacientes por adherencia.
+
+### Errores comunes
+- **No escalar.** Los ingresos en pesos aplastan a la edad.
+- **Reportar "encontré 4 grupos" cuando tú pediste 4.**
+- **Agrupar y luego probar con p si los grupos difieren en las mismas variables.** Siempre difieren: los armaste así.
+- **`ward` con correlación.** No es válido.
+
 ### Ejercicios
 
 **Ejercicio.** DBSCAN te dice que todos los puntos son ruido. ¿Qué parámetro cambias y hacia dónde?
@@ -5977,6 +11109,19 @@ Los datos se crearon con 4 grupos, pero la silueta prefiere 3, porque dos están
 **Ejercicio.** Agrupas muestras de RNA-seq y los grupos coinciden con la **fecha de secuenciación**, no con la enfermedad. ¿Qué encontraste?
 
 **Solución.** Un **efecto de lote** (*batch*): una diferencia técnica, no biológica. Se incluye el lote en el diseño del análisis (en DESeq2, `~ lote + condicion`).
+
+**Ejercicio.** Programa un paso de k-means: `paso(X, centros)` devuelve `(etiquetas, nuevos_centros)`. Si un centro queda sin puntos, conserva el anterior.
+
+**Solución.** 
+```python
+import numpy as np
+def paso(X, centros):
+    d = np.linalg.norm(X[:, None, :] - centros[None, :, :], axis=2)   # cada punto con cada centro
+    e = d.argmin(axis=1)
+    nuevos = np.array([X[e == k].mean(axis=0) if (e == k).any() else centros[k]
+                       for k in range(len(centros))])
+    return e, nuevos
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia `eps` a 0.05 y a 1. Mira qué pasa.
@@ -6045,6 +11190,49 @@ ax.legend(); plt.show()
 ```
 Para UMAP, en tu equipo o en Colab: `pip install umap-learn`.
 
+### Más a fondo
+#### PCA en palabras
+Imagina la sombra de un objeto. PCA gira el objeto hasta encontrar la sombra que **más se parece** a él. PC1 es la dirección más ancha; PC2, la más ancha entre las que son perpendiculares a la primera.
+
+#### ¿Cuántos ejes conservar?
+- Los que sumen 80 o 90% de la varianza: `PCA(n_components=0.9)` los elige solo.
+- El codo de la gráfica de varianza (*scree plot*).
+- En célula única, entre 10 y 50 por costumbre.
+
+#### Leer las cargas
+```python
+import pandas as pd
+from sklearn.datasets import load_wine
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+d = load_wine(as_frame=True)
+p = PCA(2).fit(StandardScaler().fit_transform(d.data))
+c = pd.Series(p.components_[0], index=d.data.columns)
+print(c.reindex(c.abs().sort_values(ascending=False).index).head(4).round(2))
+print("Varianza explicada:", p.explained_variance_ratio_.round(2))
+```
+Esas son las variables que definen PC1. El **signo** no significa nada por sí solo: en otra versión puede salir al revés, y el resultado es el mismo.
+
+#### Parámetros de t-SNE y UMAP
+| Método | Parámetro | Bajo | Alto |
+|---|---|---|---|
+| t-SNE | `perplexity` (5 a 50) | islas pequeñas | estructura más general |
+| UMAP | `n_neighbors` (5 a 50) | detalle local | visión global |
+| UMAP | `min_dist` (0 a 0.5) | puntos apretados | puntos sueltos |
+
+Prueba siempre 3 valores y 2 semillas. Si una "isla" solo aparece con una combinación, no la reportes.
+
+UMAP es más rápido, conserva algo mejor lo global y puede proyectar datos nuevos. t-SNE clásico no puede.
+
+#### PCA como detector de problemas
+Colorea el mismo PCA por condición, por lote, por sexo y por profundidad de secuenciación. Si PC1 separa lotes, tienes un problema que ningún modelo arregla después si condición y lote están mezclados.
+
+### Errores comunes
+- **Agrupar sobre las coordenadas de UMAP** y tratar los grupos como prueba. Agrupa sobre los PCs.
+- **No escribir el porcentaje de varianza** en los ejes.
+- **PCA sin escalar** cuando las unidades son distintas.
+- **Interpretar la distancia entre islas.**
+
 ### Ejercicios
 
 **Ejercicio.** En un PCA de RNA-seq, una muestra tratada cae en medio de los controles. Da dos explicaciones.
@@ -6054,6 +11242,18 @@ Para UMAP, en tu equipo o en Colab: `pip install umap-learn`.
 **Ejercicio.** Un informe dice: "en el UMAP, las células T están más lejos de las B que de los monocitos, así que son más distintas". ¿Es válido?
 
 **Solución.** No. La distancia entre grupos en UMAP no es confiable. Se compara en el espacio original o con PCA.
+
+**Ejercicio.** Escribe `pca(X, k)` con NumPy: centra, usa `np.linalg.svd` y devuelve `(coordenadas, proporcion_varianza)` de los k primeros ejes.
+
+**Solución.** 
+```python
+import numpy as np
+def pca(X, k):
+    C = X - X.mean(axis=0)
+    U, S, Vt = np.linalg.svd(C, full_matrices=False)
+    var = S**2 / (S**2).sum()
+    return C @ Vt[:k].T, var[:k]
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo.
@@ -6129,6 +11329,51 @@ print("Riesgo del paciente nuevo:", joblib.load("modelo.joblib").predict_proba(n
 > **Si ves muchos avisos amarillos en tu computador.** Desde scikit-learn 1.10, `C` está cambiando de nombre a `alpha`, que es su inverso (`alpha = 1/C`). El código funciona igual. Un *FutureWarning* avisa de un cambio futuro: no es un error.
 Los datos son simulados. El paciente nuevo tiene un valor faltante y el pipeline lo resuelve solo.
 
+### Más a fondo
+#### El pipeline con validación cruzada
+```python
+import numpy as np, pandas as pd
+from sklearn.pipeline import make_pipeline
+from sklearn.compose import make_column_transformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder, FunctionTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score
+d = pd.read_csv("sesiones.csv")
+y = d["complicacion"].notna().astype(int)
+ganancia = lambda t: pd.DataFrame({"kg": t["peso_pre"] - t["peso_post"]})
+prep = make_column_transformer(
+    (make_pipeline(FunctionTransformer(ganancia), StandardScaler()), ["peso_pre", "peso_post"]),
+    (make_pipeline(SimpleImputer(strategy="median", add_indicator=True), StandardScaler()), ["ktv", "duracion_min"]),
+    (OneHotEncoder(handle_unknown="ignore"), ["maquina_id"]))
+r = cross_val_score(make_pipeline(prep, LogisticRegression()), d, y, cv=5, scoring="roc_auc")
+print("AUC:", r.round(2), "media", r.mean().round(2))
+```
+`cross_val_score` recibe el pipeline **entero**: en cada vuelta vuelve a aprender mediana, escalado y categorías solo con el entrenamiento. Mira el resultado: ronda 0.5, es decir, azar. Con estas columnas **no** se puede predecir la complicación. Es una respuesta válida, y publicarla dice más de ti que un 0.99 con fuga. Fíjate también en cuánto saltan los cinco valores: con pocos casos, una sola división te habría engañado.
+
+#### Un paso hecho por ti
+`FunctionTransformer` convierte cualquier función en un paso. Sirve si la función **no aprende nada** de los datos. Si aprende (por ejemplo, guarda un percentil), escribe una clase:
+```python
+from sklearn.base import BaseEstimator, TransformerMixin
+class Recortar(BaseEstimator, TransformerMixin):
+    def __init__(self, q=.99): self.q = q
+    def fit(self, X, y=None):
+        self.tope_ = np.quantile(X, self.q, axis=0); return self     # aprende
+    def transform(self, X): return np.minimum(X, self.tope_)          # aplica
+```
+
+#### Validación anidada
+Si ajustas con `GridSearchCV` y reportas `best_score_`, el número sale algo inflado: elegiste el mejor de muchos. Lo correcto es envolver la búsqueda en otra validación: `cross_val_score(GridSearchCV(...), X, y, cv=5)`.
+
+#### Guardar y volver a usar
+`joblib.dump(busqueda.best_estimator_, "modelo.joblib")` guarda preparación y modelo. Una `lambda` dentro del pipeline **no** se puede guardar: define la función con `def` en un archivo `.py` que también exista donde lo cargues.
+
+### Errores comunes
+- **`modelo_C` con un solo guion.** Son dos: `modelo__C`.
+- **Rejilla de 6 parámetros por 5 valores.** Son 15.625 combinaciones por 5 particiones. Usa la búsqueda al azar.
+- **Transformar antes del pipeline "porque es más cómodo".** Vuelve la fuga.
+- **Columnas que no nombras** en ColumnTransformer: se **descartan** en silencio (`remainder="drop"`).
+
 ### Ejercicios
 
 **Ejercicio.** ¿Para qué sirve `handle_unknown="ignore"`?
@@ -6138,6 +11383,10 @@ Los datos son simulados. El paciente nuevo tiene un valor faltante y el pipeline
 **Ejercicio.** Quieres probar también estrategia de nulos "mean" y "median". ¿Cómo se llama ese parámetro en la búsqueda?
 
 **Solución.** `prep__num__nulos__strategy`: se sigue el camino de nombres, separado por doble guion bajo.
+
+**Ejercicio.** Tu búsqueda prueba 4 valores de `C`, 3 de `max_iter` y 2 estrategias de nulos con 5 particiones. ¿Cuántos modelos entrena?
+
+**Solución.** 4 × 3 × 2 = 24 combinaciones por 5 particiones = **120**, más 1 final con todos los datos (`refit`).
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y agrega la búsqueda de la estrategia de nulos.
@@ -6208,6 +11457,40 @@ shap.plots.beeswarm(exp[:, :, 1])      # global
 shap.plots.waterfall(exp[0, :, 1])     # un caso
 ```
 
+### Más a fondo
+#### Leer un waterfall con números
+Riesgo base del modelo: 20%. Este paciente: 45%.
+
+| Variable | Valor | Empuja |
+|---|---|---|
+| Albúmina | 2.9 | +18 |
+| Edad | 78 | +12 |
+| Acceso | fístula | -5 |
+| **Suma** | | 20 + 25 = 45 |
+
+Eso es SHAP: lo que cada variable aporta desde el promedio hasta su predicción. `force_plot` es el mismo dibujo acostado.
+
+#### Las otras gráficas
+- **`summary_plot`** (o *beeswarm*): cada punto es un paciente; el color es el valor de la variable. Rojo a la derecha: valores altos **suben** el riesgo.
+- **`dependence_plot`**: una variable contra su efecto. Muestra umbrales: *el efecto de la albúmina cambia por debajo de 3.5*.
+
+Para árboles usa `TreeExplainer`: exacto y rápido. En modelos de clasificación, revisa si los valores están en **log-odds** y no en probabilidad: es lo habitual en boosting.
+
+#### LIME
+Crea copias del paciente con pequeños cambios, mira qué responde el modelo y ajusta una regresión sencilla **alrededor de ese caso**. Es rápido y sirve para texto e imágenes, pero es menos estable: dos corridas pueden dar explicaciones distintas. Hoy se usa más SHAP.
+
+#### Modelos que no necesitan explicación
+Regresión logística, árbol pequeño, puntajes clínicos con enteros. Si dan casi lo mismo que la caja negra, en salud son mejor opción: el médico puede revisar la cuenta él mismo.
+
+#### Interpretar para depurar
+Es el uso más valioso. Si la variable número uno es `id_equipo` o `hora_registro`, el modelo encontró un atajo. En un estudio famoso, un modelo de neumonía en radiografías reconocía **el hospital**, por las marcas de la placa, y no la enfermedad.
+
+### Errores comunes
+- **"SHAP demuestra que la albúmina baja causa…".** Explica el modelo.
+- **Repartir importancia entre variables gemelas** y concluir que ninguna importa. Entre dos muy correlacionadas, la permutación baja las dos.
+- **Permutar sobre el entrenamiento.** Hazlo sobre la prueba.
+- **Mostrar 30 variables al médico.** Con 5 basta.
+
 ### Ejercicios
 
 **Ejercicio.** Explica a un médico: riesgo base 20%; edad +12, albúmina baja +18, fístula -5.
@@ -6217,6 +11500,18 @@ shap.plots.waterfall(exp[0, :, 1])     # un caso
 **Ejercicio.** El modelo predice menor mortalidad en neumonía para los asmáticos. ¿Qué pudo pasar?
 
 **Solución.** Es un caso real: a los asmáticos los ingresaban directo a cuidados intensivos, y por eso morían menos. El modelo aprendió el efecto del tratamiento, no el riesgo. Sin interpretarlo, habría sido peligroso.
+
+**Ejercicio.** Escribe `importancia(predecir, X, y, col, semilla=0)`: devuelve cuánto **baja** la exactitud al desordenar la columna `col`. No debe modificar la matriz original.
+
+**Solución.** 
+```python
+import numpy as np
+def importancia(predecir, X, y, col, semilla=0):
+    base = (predecir(X) == y).mean()
+    Z = X.copy()
+    Z[:, col] = np.random.default_rng(semilla).permutation(Z[:, col])
+    return float(base - (predecir(Z) == y).mean())
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo.
@@ -6265,6 +11560,46 @@ Cómo contarlo en el README:
 
 > **Versión 2.** Al revisar el proyecto encontré que seleccionaba los genes antes de separar los datos, lo que inflaba el resultado. Pasé todo a un Pipeline con validación cruzada. El AUC bajó de [valor anterior] a [valor nuevo], y ahora refleja mejor lo que pasaría con muestras nuevas.
 
+### Más a fondo
+#### La auditoría, con el código que la responde
+| Pregunta | Cómo la compruebas |
+|---|---|
+| ¿Hay fuga? | Baraja las etiquetas y vuelve a correr **todo**. Debe dar cerca de 0.5. Si da 0.8, hay fuga. |
+| ¿Muestras repetidas? | `df.duplicated().sum()`, y el mismo paciente en los dos lados |
+| ¿Es mejor que el azar? | `DummyClassifier` |
+| ¿Es mejor que algo simple? | logística con 10 genes |
+| ¿Depende de la semilla? | repítelo con 10 semillas |
+
+La primera es la prueba más poderosa que existe, y casi nadie la hace:
+```python
+import numpy as np
+from sklearn.datasets import load_breast_cancer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import permutation_test_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+X, y = load_breast_cancer(return_X_y=True)
+real, azar, p = permutation_test_score(make_pipeline(StandardScaler(), LogisticRegression()), X, y,
+                                       cv=5, n_permutations=20, scoring="roc_auc", random_state=0)
+print("AUC real:", real.round(3), "| con etiquetas barajadas:", azar.mean().round(3), "| p =", round(p, 3))
+```
+
+#### El antes y el después
+| | Versión 1 | Versión 2 |
+|---|---|---|
+| Selección de genes | con todos los datos | dentro de cada partición |
+| Validación | una división | 5 particiones repetidas 5 veces |
+| Métrica | exactitud | recall por clase y matriz de confusión |
+| Explicación | ninguna | 10 genes principales y su función conocida |
+
+#### Commits que cuentan la historia
+Un commit por corrección: *"Mueve la selección de genes dentro de la validación"*, *"Agrega prueba con etiquetas barajadas"*. Quien mire tu historial verá cómo piensas. Si el proyecto fue en equipo, trabaja en una rama y propón los cambios con un pull request.
+
+### Errores comunes
+- **Borrar la versión 1.** Guárdala: el contraste es la historia.
+- **Cambiar 5 cosas en un commit.** No sabrás cuál movió el número.
+- **Exagerar.** Con 800 muestras de un solo estudio, dilo.
+
 ### Pasos de hoy
 - [ ] Pasa la lista de auditoría y anota cada falla.
 - [ ] Corrígelas en una rama aparte: Pipeline, validación y métricas.
@@ -6283,6 +11618,82 @@ Cómo contarlo en el README:
 
 - **Corriges una fuga y el AUC baja. ¿Es malo?**
   No: el número nuevo es creíble, y demuestra criterio.
+
+
+## Examen de la semana 14
+
+1. ¿Qué diferencia principal hay entre bagging y boosting?
+   - a) Boosting no puede sobreajustar
+   - b) Bagging entrena en paralelo y promedia; boosting entrena en cadena y corrige errores
+   - c) No hay diferencia
+   - d) Bagging usa redes y boosting usa árboles
+
+2. Tienes 80 muestras y 15.000 genes. ¿Qué kernel pruebas primero en una SVM?
+   - a) RBF
+   - b) Ninguno
+   - c) Polinomial de grado 5
+   - d) Lineal
+
+3. Quieres agrupar genes por la forma de su cambio, sin importar el nivel. ¿Qué distancia?
+   - a) Manhattan
+   - b) Cualquiera
+   - c) Euclidiana sin escalar
+   - d) Correlación
+
+4. ¿Qué hace k-means si los datos no tienen grupos?
+   - a) Da error
+   - b) Devuelve un solo grupo
+   - c) Devuelve k grupos de todos modos
+   - d) Marca todo como ruido
+
+5. ¿Qué **no** puedes concluir de un UMAP?
+   - a) Que conviene mirar un grupo pequeño
+   - b) Que dos grupos lejanos son más distintos que dos cercanos
+   - c) Que hay puntos parecidos entre sí
+   - d) Que hay una mezcla de lotes
+
+6. PC1 separa las muestras por fecha de secuenciación. ¿Qué es?
+   - a) Un hallazgo biológico
+   - b) Efecto de lote
+   - c) Un error de PCA
+   - d) Sobreajuste
+
+7. ¿Cómo se escribe el ajuste `C` del paso `modelo` en una búsqueda?
+   - a) `modelo.C`
+   - b) `modelo__C`
+   - c) `C[modelo]`
+   - d) `modelo_C`
+
+8. ¿Qué pasa con las columnas que no nombras en un ColumnTransformer?
+   - a) Dan error
+   - b) Se escalan
+   - c) Pasan sin cambios
+   - d) Se descartan
+
+9. SHAP da +0.18 a "albúmina baja". ¿Qué significa?
+   - a) Que 18% de los pacientes la tiene baja
+   - b) Que en este modelo empuja la predicción hacia arriba para ese caso
+   - c) Que la albúmina baja causa la enfermedad
+   - d) Que el modelo falla 18%
+
+10. Barajas las etiquetas, repites todo y obtienes AUC de 0.85. ¿Qué indica?
+   - a) El modelo es excelente
+   - b) Hay fuga de datos
+   - c) Es normal
+   - d) Faltan datos
+
+**Respuestas**
+
+- 1b: Por eso agregar árboles puede sobreajustar en boosting, pero no en Random Forest.
+- 2d: Con tantas variables ya hay espacio de sobra para separar con una recta.
+- 3d: Dos genes que suben juntos quedan cerca aunque uno se exprese 10 veces más.
+- 4c: Por eso hay que comprobar estabilidad y silueta.
+- 5b: Las distancias entre grupos dependen de los parámetros.
+- 6b: Hay que incluir el lote en el diseño o corregirlo.
+- 7b: Doble guion bajo.
+- 8d: Es el valor por defecto, `remainder="drop"`.
+- 9b: Explica el modelo, no la realidad.
+- 10b: Sin relación entre datos y etiquetas debería dar cerca de 0.5.
 
 
 # Semana 15: Deep Learning con PyTorch
@@ -6329,6 +11740,56 @@ for epoca in range(5001):
 print("Predicciones:", p.ravel().round(2))
 ```
 
+### Más a fondo
+#### Una neurona, con números
+Entradas: edad escalada 1.2 y albúmina escalada -0.8. Pesos: 0.5 y -1.0. Sesgo: 0.1.
+
+`z = 1.2×0.5 + (-0.8)×(-1.0) + 0.1 = 0.6 + 0.8 + 0.1 = 1.5`
+Con sigmoide: `1 / (1 + e^-1.5) = 0.82`. La neurona dice 82%.
+
+Una regresión logística es **exactamente** una neurona con sigmoide. Una red es muchas de ellas en capas.
+
+#### Funciones de activación
+| Función | Sale | Dónde |
+|---|---|---|
+| ReLU | 0 si es negativo, igual si es positivo | capas internas |
+| sigmoide | de 0 a 1 | salida de sí o no |
+| tanh | de -1 a 1 | redes recurrentes, casos especiales |
+| softmax | varias que suman 1 | salida de varias clases |
+
+¿Por qué ya no se usa sigmoide adentro? Porque en los extremos queda plana: su derivada es casi 0 y la señal de aprendizaje se apaga al ir hacia atrás. Es el **gradiente que se desvanece**.
+
+#### Funciones de pérdida
+| Problema | Pérdida |
+|---|---|
+| Número | error cuadrático medio |
+| Sí o no | entropía cruzada binaria |
+| Varias clases | entropía cruzada |
+
+La entropía cruzada castiga la **confianza equivocada**: si era enfermo y dijiste 0.9, la pérdida es 0.11; si dijiste 0.01, es 4.6.
+
+#### Ver el efecto de la tasa de aprendizaje
+Queremos el mínimo de `y = x²`, que está en 0. Empezamos en 5:
+```python
+for tasa in (0.01, 0.3, 0.9, 1.05):
+    x = 5.0
+    for _ in range(25): x -= tasa * 2 * x          # la derivada de x² es 2x
+    print(f"tasa {tasa}: después de 25 pasos x = {x:.4f}")
+```
+Con 0.01 apenas avanza; con 0.3 llega; con 0.9 salta de lado a lado pero se acerca; con 1.05 cada salto es más grande y **explota**. Esa última es la causa de los `nan`.
+
+#### La cuenta de los ajustes
+Iteraciones por época = ejemplos / tamaño del lote. Lotes pequeños (16 a 64): pasos ruidosos que suelen generalizar bien. Lotes grandes: más rápidos en GPU, y piden una tasa mayor.
+
+#### Capa densa y arquitectura
+En una **capa densa** cada neurona recibe todas las salidas de la capa anterior. Con 10 entradas y 16 neuronas hay 10 × 16 pesos más 16 sesgos: **176 parámetros**. La **arquitectura** es la lista de capas y tamaños: `10, 16, 8, 1`. Empieza pequeña y crece solo si el modelo no logra aprender ni los datos de entrenamiento.
+
+### Errores comunes
+- **No escalar las entradas.** Aprende lentísimo o no aprende.
+- **Pesos iniciales todos en 0.** Todas las neuronas aprenden lo mismo. Las librerías ya lo resuelven.
+- **Red profunda para 200 filas de una tabla.** Boosting casi siempre gana en tablas.
+- **Mirar solo la exactitud.** La pérdida avisa antes.
+
 ### Ejercicios
 
 **Ejercicio.** La pérdida sube y baja sin control, y a veces da `nan`. ¿Qué cambias primero?
@@ -6342,6 +11803,19 @@ print("Predicciones:", p.ravel().round(2))
 **Ejercicio.** ¿Qué activación de salida usas? (a) célula parasitada o no; (b) uno de 8 tipos de célula; (c) predecir la edad.
 
 **Solución.** (a) sigmoide, (b) softmax, (c) ninguna (salida lineal).
+
+**Ejercicio.** Escribe `neurona(x, w, b)` con sigmoide y `perdida(y, p)`: entropía cruzada binaria promedio. Recorta `p` entre 1e-7 y 1-1e-7 para no calcular log(0).
+
+**Solución.** 
+```python
+import numpy as np
+def neurona(x, w, b):
+    return 1 / (1 + np.exp(-(np.dot(x, w) + b)))
+
+def perdida(y, p):
+    p = np.clip(p, 1e-7, 1 - 1e-7)
+    return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia la tasa (0.5) por 0.01 y por 20.
@@ -6415,6 +11889,50 @@ m = torch.rand(4, 5).to(dispositivo)
 print(m.device)
 ```
 
+### Más a fondo
+#### Crear tensores
+| Quiero | Código |
+|---|---|
+| Desde una lista | `torch.tensor([1., 2., 3.])` |
+| Desde NumPy | `torch.from_numpy(a)` (comparten memoria: si cambias uno, cambia el otro) |
+| Ceros, unos, azar | `torch.zeros(3, 4)`, `torch.ones(2)`, `torch.rand(2, 3)`, `torch.randn(2, 3)` |
+| Igual forma que otro | `torch.zeros_like(x)` |
+| De vuelta a NumPy | `x.detach().cpu().numpy()` |
+
+El tipo importa: las redes esperan `float32`, y NumPy trabaja en `float64`. Las etiquetas de varias clases van en `long` (enteros).
+
+#### Cambiar la forma
+| Método | Para |
+|---|---|
+| `x.reshape(32, -1)` | aplanar; `-1` significa "calcúlalo tú" |
+| `x.view(...)` | igual, pero falla si la memoria no está seguida |
+| `x.unsqueeze(0)` | agregar una dimensión: de una imagen a un lote de una |
+| `x.squeeze(1)` | quitar una dimensión de tamaño 1 |
+| `x.permute(0, 3, 1, 2)` | cambiar el **orden** de los ejes |
+
+`reshape` y `permute` **no** son intercambiables. Si usas reshape para mover los canales, la forma queda bien y la imagen queda destruida. No da error: solo no aprende.
+
+#### Broadcasting: estirar dimensiones
+Dos formas son compatibles si, mirando desde el **final**, cada par de tamaños es igual o uno de ellos es 1.
+```python
+import numpy as np
+lote = np.ones((8, 3, 64, 64)); media = np.array([.5, .4, .3])
+try: lote - media
+except ValueError as e: print("Falla: 64 contra 3")
+print((lote - media.reshape(1, 3, 1, 1)).shape)     # ahora sí: una media por canal
+print((np.ones((5, 1)) - np.ones(5)).shape, "<- trampa: esperabas (5, 1)")
+```
+La trampa de la última línea es famosa: si tu predicción es `(32, 1)` y la etiqueta `(32,)`, la resta da `(32, 32)`. La red entrena, no da error y aprende mal.
+
+#### El grafo dinámico
+Cada operación deja una nota: "vine de multiplicar a por b". Esas notas forman un **grafo**. `backward()` lo recorre hacia atrás con la regla de la cadena. Es *dinámico* porque se vuelve a construir en cada paso: puedes usar `if` y `for` normales de Python. Después de `backward()` se libera.
+
+### Errores comunes
+- **`RuntimeError: expected Float but found Double`.** Agrega `.float()`.
+- **`mat1 and mat2 shapes cannot be multiplied`.** La capa espera otro número de entradas: imprime `x.shape` justo antes.
+- **Llamar `.numpy()` a un tensor con gradiente.** Primero `.detach()`.
+- **Guardar `perdida` en una lista.** Guarda el grafo entero y llena la memoria. Guarda `perdida.item()`.
+
 ### Ejercicios
 
 **Ejercicio.** Tienes un tensor `(32, 64, 64, 3)` que viene de Keras. ¿Cómo lo pasas al orden de PyTorch?
@@ -6428,6 +11946,18 @@ print(m.device)
 **Ejercicio.** "Expected all tensors to be on the same device". ¿Qué falta?
 
 **Solución.** Mover los datos al mismo dispositivo que el modelo: `x = x.to(dispositivo)`.
+
+**Ejercicio.** ¿Qué forma da cada suma? (a) `(4, 1) + (1, 5)`; (b) `(32, 10) + (10,)`; (c) `(3, 4) + (3,)`.
+
+**Solución.** (a) `(4, 5)`. (b) `(32, 10)`. (c) **Error**: desde el final compara 4 con 3. Se arregla con `(3, 1)`.
+
+**Ejercicio.** Verifica una derivada como lo hace un programa de pruebas. Escribe `derivada(f, x, h=1e-5)` con la fórmula central: (f(x+h) - f(x-h)) / 2h.
+
+**Solución.** 
+```python
+def derivada(f, x, h=1e-5):
+    return (f(x + h) - f(x - h)) / (2 * h)
+```
 
 ### Pasos de hoy
 - [ ] Abre Colab, activa la GPU y ejecuta el ejemplo.
@@ -6522,6 +12052,60 @@ print("Exactitud:", ((prob > .5).numpy() == yp).mean().round(3))
 torch.save(red.state_dict(), "red.pt")
 ```
 
+### Más a fondo
+#### Dos maneras de definir una red
+```python
+# Rápida: una capa tras otra
+red = nn.Sequential(nn.Linear(30, 64), nn.ReLU(), nn.Dropout(.2), nn.Linear(64, 1))
+
+# Con clase: cuando el camino no es recto (dos entradas, saltos, varias salidas)
+class DosEntradas(nn.Module):
+    def __init__(self):
+        super().__init__()                 # sin esto, nada funciona
+        self.clinica = nn.Linear(10, 16)
+        self.genes = nn.Linear(500, 16)
+        self.salida = nn.Linear(32, 1)
+    def forward(self, c, g):
+        return self.salida(torch.cat([torch.relu(self.clinica(c)), torch.relu(self.genes(g))], 1))
+```
+
+#### Tu propio Dataset
+Tres métodos y listo. Sirve cuando los datos no caben en memoria: lee uno por uno.
+```python
+class Celulas(torch.utils.data.Dataset):
+    def __init__(self, tabla, transf): self.t, self.f = tabla, transf
+    def __len__(self): return len(self.t)
+    def __getitem__(self, i):
+        fila = self.t.iloc[i]
+        return self.f(Image.open(fila.ruta).convert("RGB")), float(fila.parasitada)
+```
+
+#### Pérdida y salida: la tabla que evita la mitad de los errores
+| Problema | Neuronas de salida | Pérdida | Etiqueta |
+|---|---|---|---|
+| Sí o no | 1, sin sigmoide | `BCEWithLogitsLoss` | float, misma forma |
+| Varias clases | una por clase, sin softmax | `CrossEntropyLoss` | long, número de clase |
+| Número | 1 | `MSELoss` o `L1Loss` | float |
+
+Las dos primeras aplican la activación por dentro. Si la pones tú también, se aplica **dos veces**.
+
+#### Optimizadores
+- **SGD con momento**: simple; con la tasa bien elegida, muy bueno en imágenes.
+- **Adam**: ajusta el paso de cada peso. Funciona casi sin tocar nada con `lr=1e-3`.
+- **AdamW**: Adam con la penalización de pesos bien hecha. **Tu opción por defecto.**
+
+#### Guardar bien
+Guarda `state_dict()` (los pesos), no el objeto entero. Para continuar un entrenamiento guarda también el optimizador y la época. Junto al archivo, deja escrito el escalador: sin él, la red recibe datos en otra escala.
+
+#### Prueba de cordura
+Antes de entrenar horas, intenta que la red **memorice un solo lote**: 100 pasos con los mismos 32 ejemplos. La pérdida debe llegar casi a 0. Si no llega, hay un error en el código, no en los datos.
+
+### Errores comunes
+- **Olvidar `super().__init__()`.**
+- **Guardar capas en una lista normal.** PyTorch no las ve y no las entrena. Usa `nn.ModuleList`.
+- **Olvidar `red.eval()`.** Resultados distintos cada vez.
+- **`(32, 1)` contra `(32,)`.** Usa `.squeeze(1)`.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Por qué no hay sigmoide en `forward`?
@@ -6537,6 +12121,14 @@ red.load_state_dict(torch.load("red.pt"))
 red.eval()
 ```
 Hay que crear primero la misma arquitectura, porque `state_dict` guarda solo los pesos.
+
+**Ejercicio.** Ordena las líneas: `perdida.backward()`, `opt.step()`, `pred = red(x)`, `opt.zero_grad()`, `perdida = criterio(pred, y)`.
+
+**Solución.** `zero_grad`, `pred`, `perdida`, `backward`, `step`. El `zero_grad` puede ir también al final, después de `step`; lo que no puede es ir entre `backward` y `step`, porque borraría lo que acabas de calcular.
+
+**Ejercicio.** ¿Cuántos parámetros tiene `nn.Linear(30, 32)`? ¿Y la red `30, 32, 1` completa?
+
+**Solución.** 30×32 pesos + 32 sesgos = **992**. La segunda capa: 32×1 + 1 = 33. Total **1.025**.
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo en Colab.
@@ -6613,6 +12205,49 @@ for p in r.parameters(): p.requires_grad = False
 r.fc = nn.Linear(r.fc.in_features, 1)
 ```
 
+### Más a fondo
+#### Una convolución, a mano
+Un filtro de 3×3 se desliza por la imagen. En cada posición multiplica y suma. Este detecta bordes verticales:
+```python
+import numpy as np
+img = np.zeros((5, 6), int); img[:, 3:] = 9                  # mitad oscura, mitad clara
+f = np.array([[-1, 0, 1]] * 3)
+sal = np.array([[(img[i:i+3, j:j+3] * f).sum() for j in range(4)] for i in range(3)])
+print(img, "\n\nMapa de rasgos:\n", sal)
+```
+El resultado es alto justo donde cambia la intensidad. Ese es un **mapa de rasgos**. Una capa con 16 filtros produce 16 mapas. La gran idea: los números del filtro **no los pones tú**, los aprende la red.
+
+#### ¿Por qué gana a una red densa?
+- **Comparte pesos**: el mismo filtro sirve en toda la imagen. Un `Conv2d(3, 16, 3)` tiene 448 parámetros; una capa densa sobre 64×64×3 con 16 neuronas, 196.624.
+- **No le importa el lugar**: el parásito se detecta igual arriba o abajo.
+
+Parámetros de una convolución: `(kernel² × canales de entrada + 1) × filtros`. Para 3, 16 y kernel 3: (9×3+1)×16 = 448.
+
+#### Pooling
+**Max** se queda con el valor más fuerte: "¿hay un borde por aquí?". **Average** promedia, y se usa al final, resumiendo cada mapa en un número (`AdaptiveAvgPool2d(1)`): así la red acepta imágenes de cualquier tamaño.
+
+#### Transferencia, en dos etapas
+1. Congela todo y entrena solo la última capa, 3 a 5 épocas.
+2. Descongela las últimas capas y sigue con una tasa 10 veces menor.
+
+Las imágenes deben prepararse **como en el entrenamiento original**: 224×224 y la media y desviación de ImageNet. Viene incluido: `ResNet18_Weights.DEFAULT.transforms()`.
+
+#### Keras y PyTorch, lado a lado
+| Keras | PyTorch |
+|---|---|
+| `Conv2D(16, 3, padding="same")` | `nn.Conv2d(3, 16, 3, padding=1)` |
+| deduce los canales de entrada | se los dices tú |
+| canales al final | canales primero |
+| `activation="relu"` adentro | `nn.ReLU()` aparte |
+| `Dense(1, activation="sigmoid")` | `nn.Linear(64, 1)` y la pérdida con logits |
+| `model.fit(...)` | tu ciclo |
+
+### Errores comunes
+- **Aumento de datos en validación.** Solo en entrenamiento.
+- **Voltear lo que no se puede voltear.** Una radiografía de tórax al revés pone el corazón a la derecha.
+- **Dividir por imagen y no por paciente.** Fuga.
+- **No normalizar como la red original** en transferencia.
+
 ### Ejercicios
 
 **Ejercicio.** Imagen de 128×128, tres bloques como los del ejemplo. ¿Qué tamaño sale?
@@ -6626,6 +12261,14 @@ r.fc = nn.Linear(r.fc.in_features, 1)
 **Ejercicio.** Solo tienes 300 radiografías. ¿Red desde cero o transferencia?
 
 **Solución.** Transferencia. Con 300 imágenes, una red desde cero sobreajusta casi seguro.
+
+**Ejercicio.** Escribe `salida(tam, kernel, stride=1, padding=0)` con la fórmula de la lección (división entera hacia abajo).
+
+**Solución.** 
+```python
+def salida(tam, kernel, stride=1, padding=0):
+    return (tam + 2 * padding - kernel) // stride + 1
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y verifica los tamaños a mano.
@@ -6699,6 +12342,48 @@ for epoca in range(100):
 red.load_state_dict(mejores_pesos)                    # vuelve al mejor momento
 ```
 
+### Más a fondo
+#### Cada técnica y dónde actúa
+| Técnica | Cómo ayuda | Valor de inicio |
+|---|---|---|
+| Aumento de datos | más variedad | giros y volteos con sentido |
+| Dropout | ninguna neurona es indispensable | 0.2 a 0.5 en capas densas |
+| Weight decay | pesos pequeños, función más suave | 0.01 con AdamW |
+| Parada temprana | corta antes de memorizar | paciencia de 5 a 10 |
+| Red más pequeña | menos capacidad de memorizar | siempre es la primera que olvidamos |
+
+#### Batch normalization
+Después de cada capa, centra y escala los valores **del lote**. Permite tasas más altas, entrena más rápido y estable. Detalles que preguntan:
+- En `train()` usa la media del lote; en `eval()`, la media acumulada. Por eso olvidar `eval()` cambia los resultados.
+- Con lotes muy pequeños (2 o 4) funciona mal.
+- El orden habitual: convolución, batch norm, ReLU.
+
+#### Dropout visto con números
+```python
+import numpy as np
+rng = np.random.default_rng(0); x = np.ones(10); p = .4
+m = rng.random(10) > p
+print("Entrenando:", (x * m / (1 - p)).round(2))   # apaga algunas y sube las demás
+print("Evaluando: ", x)                            # no hace nada
+```
+¿Por qué dividir entre 0.6? Para que la suma promedio sea la misma en los dos momentos.
+
+#### Programadores de tasa
+| Programador | Idea |
+|---|---|
+| `ReduceLROnPlateau` | baja cuando la validación se estanca |
+| `CosineAnnealingLR` | baja suave, en curva |
+| `OneCycleLR` | sube y luego baja; muy rápido para llegar a un buen punto |
+
+#### Diagnóstico en 1 minuto
+1. ¿Memoriza un lote? Si no, hay un error de código. 2. ¿Baja la pérdida de entrenamiento? Si no: tasa, escalado o red muy pequeña. 3. ¿Baja la de validación? Si no: sobreajuste, regulariza. 4. ¿Validación **mejor** que entrenamiento? Puede ser normal, porque dropout solo actúa al entrenar.
+
+### Errores comunes
+- **Poner todas las técnicas a la vez.** No sabrás cuál sirvió.
+- **Parada temprana mirando la prueba.** Se mira la validación.
+- **Dropout de 0.5 en una red que no llega a aprender.** Empeora el subajuste.
+- **`plan.step()` dentro del ciclo de lotes** cuando debía ir por época.
+
 ### Ejercicios
 
 **Ejercicio.** Entrenamiento: 0.40, 0.25, 0.12, 0.05. Validación: 0.42, 0.31, 0.33, 0.45. ¿En qué época te quedas?
@@ -6708,6 +12393,22 @@ red.load_state_dict(mejores_pesos)                    # vuelve al mejor momento
 **Ejercicio.** ¿Por qué se copia con `deepcopy` y no con `mejores_pesos = red.state_dict()`?
 
 **Solución.** Porque `state_dict()` devuelve referencias a los pesos vivos, que siguen cambiando. Al final tendrías los últimos, no los mejores.
+
+**Ejercicio.** Escribe `parada(perdidas, paciencia, minimo=1e-4)`: recorre las pérdidas de validación y devuelve `(mejor_epoca, epoca_en_que_para)`, contando desde 0. Si nunca se dispara, la segunda es la última época.
+
+**Solución.** 
+```python
+def parada(perdidas, paciencia, minimo=1e-4):
+    mejor, mejor_ep, espera = float("inf"), 0, 0
+    for i, p in enumerate(perdidas):
+        if p < mejor - minimo:
+            mejor, mejor_ep, espera = p, i, 0
+        else:
+            espera += 1
+            if espera >= paciencia:
+                return mejor_ep, i
+    return mejor_ep, len(perdidas) - 1
+```
 
 ### Pasos de hoy
 - [ ] Agrega validación, parada temprana y dropout a tu red del día 3.
@@ -6770,6 +12471,48 @@ datos_val = DataLoader(val, batch_size=64)
 ```
 Revisa que `todo.classes` tenga solo las dos clases: la copia de Kaggle trae una carpeta repetida que puede colarse como una tercera.
 
+### Más a fondo
+#### Colab sin sorpresas
+- **GPU**: *Entorno de ejecución, Cambiar tipo de entorno, T4 GPU*. Compruébalo con `!nvidia-smi`.
+- **Se borra todo** al desconectarse. Monta Drive y guarda ahí los pesos:
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+torch.save(red.state_dict(), "/content/drive/MyDrive/malaria.pt")
+```
+- Copia las imágenes **a la máquina** (`/content`) antes de entrenar. Leer 27.000 archivos desde Drive es lentísimo.
+- La sesión gratuita se corta por inactividad y tiene un límite diario variable.
+
+#### Semillas, todas
+```python
+import random, numpy as np, torch
+def fijar(s=42):
+    random.seed(s); np.random.seed(s); torch.manual_seed(s)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+```
+Una sola semilla puede ser suerte. Corre 3 y reporta media y desviación: para comparar dos marcos es imprescindible.
+
+#### La tabla de comparación honesta
+| | Keras | PyTorch |
+|---|---|---|
+| Exactitud (media ± DE, 3 semillas) | | |
+| Recall de parasitadas | | |
+| Segundos por época | | |
+| Parámetros | | |
+| Líneas de código | | |
+
+Los parámetros deben ser **iguales**. Si no lo son, no es la misma red.
+
+#### El detalle que da nivel
+El conjunto de malaria tiene varias células **del mismo paciente** (el nombre del archivo empieza con el código del portaobjetos). Si divides al azar, células del mismo paciente quedan en los dos lados y la exactitud sale inflada. Divide por paciente con `GroupShuffleSplit` y compara los dos números. Pocos proyectos públicos lo hacen, y es una excelente historia para la entrevista.
+
+### Errores comunes
+- **Dejar la GPU conectada sin usarla.** Pierdes tu cuota del día.
+- **"PyTorch es mejor que Keras"** porque dio 0.3% más. Está dentro de la variación de la semilla.
+- **No guardar los pesos** y perder dos horas.
+- **Subir las 27.000 imágenes a GitHub.** Enlaza el origen.
+
 ### Pasos de hoy
 - [ ] Prepara los datos en Colab y entrena la CNN del día 4 con la parada temprana del día 5.
 - [ ] Llena una tabla: exactitud, recall, parámetros y tiempo, Keras contra PyTorch.
@@ -6788,6 +12531,82 @@ Revisa que `todo.classes` tenga solo las dos clases: la copia de Kaggle trae una
 
 - **¿Por qué mirar las imágenes mal clasificadas?**
   Porque revelan etiquetas malas o problemas de los datos.
+
+
+## Examen de la semana 15
+
+1. ¿Qué pasa si quitas las funciones de activación de una red de 10 capas?
+   - a) Nada
+   - b) Aprende más rápido
+   - c) Da error
+   - d) Equivale a una sola capa lineal
+
+2. La pérdida da `nan` a los pocos pasos. ¿Qué pruebas primero?
+   - a) Agregar capas
+   - b) Quitar la normalización
+   - c) Bajar la tasa de aprendizaje
+   - d) Subir el tamaño del lote
+
+3. ¿Para qué sirve `x.permute(0, 3, 1, 2)`?
+   - a) Aplanar la imagen
+   - b) Pasar de canales al final a canales primero
+   - c) Mover el tensor a la GPU
+   - d) Agregar un lote
+
+4. Predicción `(32, 1)` y etiqueta `(32,)`. ¿Qué forma tiene la resta?
+   - a) (32, 1)
+   - b) (32, 32)
+   - c) Da error
+   - d) (32,)
+
+5. ¿Por qué se llama `opt.zero_grad()`?
+   - a) Para liberar la GPU
+   - b) Porque PyTorch acumula los gradientes entre pasos
+   - c) Para apagar dropout
+   - d) Para reiniciar los pesos
+
+6. Usas `BCEWithLogitsLoss`. ¿Qué pones en la última capa?
+   - a) Una sigmoide
+   - b) Un softmax
+   - c) Una ReLU
+   - d) Una capa lineal sin activación
+
+7. Entrada de 64×64, `Conv2d` con kernel 3 y padding 1, y luego `MaxPool2d(2)`. ¿Tamaño?
+   - a) 64×64
+   - b) 32×32
+   - c) 31×31
+   - d) 62×62
+
+8. Tienes 300 imágenes médicas. ¿Qué estrategia conviene?
+   - a) Una red profunda desde cero
+   - b) Esperar a tener un millón
+   - c) Regresión lineal sobre los píxeles
+   - d) Transferencia desde una red ya entrenada
+
+9. La pérdida de entrenamiento baja y la de validación sube. ¿Qué ocurre?
+   - a) Todo va bien
+   - b) Sobreajuste
+   - c) Subajuste
+   - d) Tasa muy baja
+
+10. Divides 27.000 células al azar y varias son del mismo paciente. ¿Qué problema hay?
+   - a) La GPU se llena
+   - b) Fuga: el mismo paciente queda en entrenamiento y en prueba
+   - c) Ninguno
+   - d) Faltan datos
+
+**Respuestas**
+
+- 1d: Componer funciones lineales da otra función lineal.
+- 2c: Pasos demasiado grandes hacen que los pesos exploten. Revisa también nulos en los datos.
+- 3b: Con `reshape` la forma quedaría igual, pero la imagen quedaría destruida.
+- 4b: Es broadcasting. No avisa y la red aprende mal.
+- 5b: Sin eso, cada paso arrastra los anteriores.
+- 6d: La pérdida ya aplica la sigmoide.
+- 7b: La convolución no lo cambia y el pooling lo divide entre 2.
+- 8d: Aprovechas filtros ya aprendidos y entrenas pocas capas.
+- 9b: Regulariza, consigue más datos o quédate con la mejor época.
+- 10b: Hay que dividir por paciente.
 
 
 # Semana 16: MLOps básico y cierre del mes
@@ -6836,6 +12655,44 @@ mlflow ui          # abre http://localhost:5000
 ```
 En versiones anteriores a la 3, `name="modelo"` se escribe `artifact_path="modelo"`.
 
+### Más a fondo
+#### Comparar corridas sin perderte
+En la interfaz de MLflow: marca varias corridas y pulsa **Compare**. Puedes filtrar como en SQL: `metrics.auc_media > 0.98 and params.max_depth = '5'`. Desde código:
+```python
+mejor = mlflow.search_runs(experiment_names=["cancer-mama"], order_by=["metrics.auc_media DESC"]).iloc[0]
+print(mejor["run_id"], mejor["metrics.auc_media"])
+```
+
+#### Registro automático
+`mlflow.autolog()` antes de entrenar guarda parámetros, métricas y modelo sin que escribas nada. Funciona con scikit-learn, PyTorch Lightning, XGBoost y otros. Ideal para empezar; después eliges qué guardar.
+
+#### Registro de modelos con alias
+```python
+from mlflow import MlflowClient
+v = mlflow.register_model(f"runs:/{mejor.run_id}/modelo", "riesgo")
+MlflowClient().set_registered_model_alias("riesgo", "campeon", v.version)
+modelo = mlflow.sklearn.load_model("models:/riesgo@campeon")
+```
+La API carga siempre `@campeon`. Para cambiar de modelo mueves el alias: no tocas el código. Si algo sale mal, lo devuelves a la versión anterior en un segundo.
+
+#### Qué versión de los datos usé
+Guarda una huella del archivo. Si cambia un solo byte, cambia la huella:
+```python
+import hashlib, pathlib
+def huella(ruta): return hashlib.sha256(pathlib.Path(ruta).read_bytes()).hexdigest()[:12]
+print("sesiones.csv", huella("sesiones.csv"))
+```
+Se registra con `mlflow.log_param("datos", huella(...))`. Para versionar archivos grandes existe **DVC**: funciona como Git, pero guarda los datos en S3 u otro lugar.
+
+#### Alternativas que verás en ofertas
+Weights & Biases, Neptune, Comet, y las propias de cada nube (SageMaker, Vertex AI, Azure ML). La idea es la misma: aprende una y entiendes todas.
+
+### Errores comunes
+- **Registrar solo los intentos buenos.** Los malos te ahorran repetirlos.
+- **Nombres como "prueba2".** Usa etiquetas: `mlflow.set_tag("motivo", "agregué lote como variable")`.
+- **Subir la carpeta `mlruns/` a Git.** Va en `.gitignore`.
+- **Usar `Staging` y `Production`** de un tutorial viejo. Hoy son alias.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Parámetro, métrica o artefacto? (a) tasa de aprendizaje; (b) matriz de confusión en PNG; (c) recall de validación.
@@ -6845,6 +12702,16 @@ En versiones anteriores a la 3, `name="modelo"` se escribe `artifact_path="model
 **Ejercicio.** Dos corridas: AUC 0.951 ± 0.004 con 2 segundos de predicción, y 0.953 ± 0.02 en 40 segundos. ¿Cuál llevas a producción?
 
 **Solución.** La primera: mismo rendimiento en la práctica, más estable y 20 veces más rápida.
+
+**Ejercicio.** Escribe `mejor_corrida(corridas)`: cada una es un diccionario con `nombre`, `auc`, `de` y `seg`. Regla: entre las que están a menos de **una desviación** (`de` de la mejor) del mejor AUC, elige la más rápida.
+
+**Solución.** 
+```python
+def mejor_corrida(corridas):
+    top = max(corridas, key=lambda c: c["auc"])
+    cerca = [c for c in corridas if c["auc"] >= top["auc"] - top["de"]]
+    return min(cerca, key=lambda c: c["seg"])["nombre"]
+```
 
 ### Pasos de hoy
 - [ ] Instala MLflow en un entorno virtual y ejecuta el ejemplo.
@@ -6917,6 +12784,59 @@ fastapi dev api.py        # abre http://127.0.0.1:8000/docs
 ```
 Usa el `modelo.joblib` que guardaste en el día 14.4.
 
+### Más a fondo
+#### Diseñar bien las direcciones
+| Quiero | Método y ruta |
+|---|---|
+| Lista de pacientes | `GET /pacientes?sede=norte` |
+| Uno | `GET /pacientes/14` |
+| Crear | `POST /pacientes` |
+| Reemplazar o cambiar parte | `PUT` o `PATCH /pacientes/14` |
+| Borrar | `DELETE /pacientes/14` |
+
+El sustantivo va en la ruta y la acción en el método. `GET` nunca cambia nada, y sus parámetros quedan en registros e historiales: por eso los datos clínicos van en el cuerpo de un `POST`.
+
+#### Más códigos
+`201` creado, `204` hecho y sin contenido, `401` no te identificaste, `403` no tienes permiso, `429` demasiadas peticiones, `503` no disponible. Regla: **4xx** es error de quien pregunta; **5xx**, tuyo.
+
+#### Validar de verdad con Pydantic
+```python
+from typing import Literal
+from pydantic import BaseModel, Field, model_validator
+
+class Sesion(BaseModel):
+    acceso: Literal["fístula", "catéter", "injerto"]
+    peso_pre: float = Field(gt=20, lt=250, examples=[72.5])
+    peso_post: float = Field(gt=20, lt=250, examples=[70.1])
+
+    @model_validator(mode="after")
+    def coherente(self):
+        if self.peso_post > self.peso_pre:
+            raise ValueError("peso_post no puede ser mayor que peso_pre")
+        return self
+```
+Con `Literal` solo se aceptan esos tres valores, y `/docs` los muestra como lista.
+
+#### Errores claros
+```python
+from fastapi import HTTPException
+if paciente is None:
+    raise HTTPException(404, detail="No existe el paciente 14")
+```
+No devuelvas nunca el error interno completo: puede mostrar rutas, consultas o datos.
+
+#### Cargar el modelo al arrancar
+La línea `modelo = joblib.load(...)` al inicio del archivo ya funciona. En proyectos más grandes verás `lifespan`, una función que prepara cosas al arrancar y las cierra al terminar.
+
+#### Lotes y versiones
+Ofrece `/predecir-lote` que reciba una lista: es mucho más rápido que 1.000 llamadas. Y pon versión en la ruta (`/v1/predecir`): el día que cambies el formato, no rompes a quien ya la usa.
+
+### Errores comunes
+- **`def` o `async def`.** Si dentro usas scikit-learn, que ocupa el procesador, deja `def`: FastAPI lo corre aparte. Con `async def` bloqueas a todos.
+- **Columnas en otro orden** al crear la tabla para predecir.
+- **Devolver tipos de NumPy.** Conviértelos con `float()`.
+- **Devolver 200 con un mensaje de error adentro.** Usa el código correcto.
+
 ### Ejercicios
 
 **Ejercicio.** Envías `"edad": 300`. ¿Qué responde la API y quién lo decidió?
@@ -6926,6 +12846,20 @@ Usa el `modelo.joblib` que guardaste en el día 14.4.
 **Ejercicio.** ¿GET o POST para enviar datos de un paciente, y por qué?
 
 **Solución.** POST. Con GET los datos irían en la dirección, que queda guardada en registros e historiales.
+
+**Ejercicio.** Imita a Pydantic. Escribe `validar(d)`: devuelve la lista de errores (vacía si todo está bien). Reglas: `edad` obligatoria, número de 0 a 120; `acceso` en {"fístula", "catéter", "injerto"}; `albumina` opcional, pero si viene debe estar entre 0 y 8. Usa los mensajes `"edad"`, `"acceso"`, `"albumina"`.
+
+**Solución.** 
+```python
+def validar(d):
+    e = []
+    edad = d.get("edad")
+    if not isinstance(edad, (int, float)) or not 0 <= edad <= 120: e.append("edad")
+    if d.get("acceso") not in {"fístula", "catéter", "injerto"}: e.append("acceso")
+    alb = d.get("albumina")
+    if alb is not None and (not isinstance(alb, (int, float)) or not 0 < alb < 8): e.append("albumina")
+    return e
+```
 
 ### Pasos de hoy
 - [ ] Sigue el tutorial oficial en español (enlace abajo): primeros pasos y cuerpo de la petición.
@@ -6989,6 +12923,48 @@ for nombre, mes in {"Enero": rng.normal(3.8, .4, 500), "Junio": rng.normal(3.45,
 ```
 **PSI**: menos de 0.1, estable; de 0.1 a 0.25, vigilar; más de 0.25, cambio importante. Con muchos datos, el valor p avisa por cualquier cosa; el PSI es más práctico.
 
+### Más a fondo
+#### Las métricas de cada nivel
+| Nivel | Qué mides | Alerta típica |
+|---|---|---|
+| Servicio | disponibilidad, errores 5xx, latencia | p95 mayor de 500 ms |
+| Datos | nulos, rangos, categorías nuevas, PSI | PSI mayor de 0.25 |
+| Predicción | porcentaje de alertas, promedio del riesgo | cambio de más de 30% |
+| Desempeño | recall, calibración | por debajo de lo acordado |
+| Uso | ¿alguien le hace caso? | alertas ignoradas |
+
+#### Por qué p95 y no el promedio
+```python
+import numpy as np
+ms = np.r_[np.full(94, 80), np.full(6, 4000)]
+print("promedio", ms.mean().round(), "| p50", np.percentile(ms, 50), "| p95", np.percentile(ms, 95))
+```
+El promedio dice 315 ms, un tiempo que **nadie** vivió: 94 personas esperaron 80 ms y 6 esperaron 4 segundos. El p95 muestra a esas seis. Se lee así: *el 95% de las respuestas tardó esto o menos*.
+
+#### Disponibilidad en palabras
+99% son 7 horas caído al mes; 99.9%, 43 minutos; 99.99%, 4 minutos.
+
+#### Qué prueba usar para detectar deriva
+| Variable | Prueba |
+|---|---|
+| Número | PSI o Kolmogorov-Smirnov |
+| Categoría | chi-cuadrado o PSI |
+| Muchas a la vez | entrena un clasificador que distinga "antes" de "ahora": si acierta (AUC lejos de 0.5), hay deriva |
+
+Cuidado con el valor p: con 100.000 filas, **cualquier** diferencia sale significativa. PSI mide tamaño, y por eso se prefiere.
+
+#### Reentrenar no siempre es la respuesta
+Primero busca la causa. Si cambió la unidad de medida (g/L en lugar de g/dL), reentrenar esconde un error de datos. Si de verdad cambió la población, reentrena, compara con el campeón en los **mismos** datos recientes y cambia solo si gana.
+
+#### Herramientas
+Evidently y NannyML (deriva, en Python), Prometheus y Grafana (métricas del servicio). Una tabla con una consulta SQL diaria y un correo también es monitoreo, y es mejor que nada.
+
+### Errores comunes
+- **Vigilar solo que el servicio responda.** Puede responder rápido y mal.
+- **Reentrenar automático sin comparar.** Puedes empeorar sin darte cuenta.
+- **Guardar datos clínicos en los registros.** Guarda el código y los valores mínimos.
+- **50 alertas diarias.** A la semana nadie las lee. En la unidad ya conoces la fatiga de alarmas.
+
 ### Ejercicios
 
 **Ejercicio.** El modelo fue entrenado con adultos y la clínica abrió pediatría. ¿Qué tipo de deriva es y qué haces?
@@ -6998,6 +12974,18 @@ for nombre, mes in {"Enero": rng.normal(3.8, .4, 500), "Junio": rng.normal(3.45,
 **Ejercicio.** Los resultados reales tardan 6 meses en conocerse. ¿Qué vigilas mientras tanto?
 
 **Solución.** Las entradas y la distribución de las predicciones: avisan antes, aunque de forma indirecta.
+
+**Ejercicio.** Escribe `estado(entreno, nuevos)`: compara dos listas de números y devuelve `"ALERTA"` si la media nueva se aleja más de 1 desviación (la del entrenamiento) o si hay más de 10% de `None`; `"vigilar"` si se aleja más de 0.5; `"estable"` en otro caso.
+
+**Solución.** 
+```python
+import statistics as st
+def estado(entreno, nuevos):
+    v = [x for x in nuevos if x is not None]
+    if 1 - len(v) / len(nuevos) > .10: return "ALERTA"
+    z = abs(st.mean(v) - st.mean(entreno)) / st.stdev(entreno)
+    return "ALERTA" if z > 1 else "vigilar" if z > .5 else "estable"
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y cambia la media de junio.
@@ -7059,6 +13047,43 @@ curl -X POST http://localhost:8000/predecir \
 ```
 En PowerShell es más fácil probar desde `http://localhost:8000/docs`.
 
+### Más a fondo
+#### Configuración por variables de entorno
+La misma imagen debe servir en tu equipo y en producción. Lo que cambia viene de afuera:
+```python
+import os, joblib
+RUTA = os.getenv("MODELO_RUTA", "modelo.joblib")      # valor por defecto
+UMBRAL = float(os.getenv("UMBRAL", "0.2"))
+modelo = joblib.load(RUTA)
+```
+```bash
+docker run --rm -p 8000:8000 -e UMBRAL=0.35 -v "$PWD/modelos":/modelos:ro \
+  -e MODELO_RUTA=/modelos/v2.joblib riesgo-api:1.0
+```
+Cambiaste de modelo y de umbral **sin reconstruir**.
+
+#### uvicorn, fastapi y trabajadores
+FastAPI define la aplicación; **uvicorn** es el servidor que la ejecuta. `fastapi run` lo llama por dentro. En otros proyectos verás `uvicorn api:app --host 0.0.0.0 --port 8000`: archivo `api.py`, variable `app`. Con `--workers 4` corren 4 copias, y cada una carga **su propio** modelo en memoria.
+
+#### Revisar la salud desde Docker
+```dockerfile
+HEALTHCHECK --interval=30s --timeout=3s CMD \
+  python -c "import urllib.request as u; u.urlopen('http://localhost:8000/salud')"
+```
+`docker ps` mostrará *healthy*. Usamos Python porque la base `slim` no trae `curl`.
+
+#### requirements para producción, separado
+`requirements.txt`: solo lo que la API usa (fastapi, scikit-learn, pandas, joblib), con versión exacta. MLflow, Jupyter y matplotlib van en `requirements-dev.txt`. Diferencia típica: 1.8 GB contra 600 MB.
+
+#### Dónde publicarla gratis o casi
+Hugging Face Spaces acepta un Dockerfile y no pide tarjeta. Google Cloud Run y Render tienen niveles gratuitos con límites. Con cualquiera, el servicio "se duerme" sin uso y la primera visita tarda.
+
+### Errores comunes
+- **Escuchar en 127.0.0.1.** Desde fuera no responde.
+- **`COPY . .` con el `.env` adentro.** La clave queda en la imagen.
+- **Versiones distintas de scikit-learn.** Aviso o error al cargar.
+- **`EXPOSE` no publica nada.** Es documentación; el puerto se abre con `-p`.
+
 ### Ejercicios
 
 **Ejercicio.** El contenedor está corriendo, pero el navegador dice "no se puede acceder". Nombra dos causas.
@@ -7068,6 +13093,10 @@ En PowerShell es más fácil probar desde `http://localhost:8000/docs`.
 **Ejercicio.** Al arrancar ves "InconsistentVersionWarning". ¿Qué haces?
 
 **Solución.** El modelo se guardó con otra versión de scikit-learn. Fija en `requirements.txt` la misma versión con la que entrenaste, o vuelve a entrenar.
+
+**Ejercicio.** El contenedor se cierra al arrancar. ¿Qué tres comandos usas para saber por qué?
+
+**Solución.** `docker ps -a` para ver el código de salida; `docker logs nombre` para leer el error; y `docker run --rm -it --entrypoint bash riesgo-api:1.0` para entrar y probar a mano. Las causas típicas: falta el archivo del modelo, falta una librería o el usuario no tiene permiso de lectura.
 
 ### Pasos de hoy
 - [ ] Escribe `requirements.txt` con versiones exactas (`pip freeze` te las da).
@@ -7130,6 +13159,48 @@ Diagrama para el README:
 datos.csv → entrenar.py → modelo.joblib → api.py → Docker → POST /predecir
 ```
 
+### Más a fondo
+#### La prueba completa, con un comando
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+python entrenar.py
+docker build -t riesgo-api:prueba .
+docker run -d --rm --name prueba -p 8001:8000 riesgo-api:prueba
+trap 'docker stop prueba' EXIT                     # apaga siempre, pase lo que pase
+for i in $(seq 20); do curl -sf localhost:8001/salud && break; sleep 1; done
+curl -sf -X POST localhost:8001/predecir -H 'Content-Type: application/json' \
+  -d '{"edad": 70, "albumina": 3.5, "acceso": "fístula"}' | tee respuesta.json
+grep -q '"riesgo"' respuesta.json && echo "TODO BIEN"
+```
+El ciclo de espera es importante: el contenedor arranca en milésimas, pero la aplicación tarda unos segundos.
+
+#### Que GitHub lo pruebe por ti
+`.github/workflows/pruebas.yml`:
+```yaml
+name: pruebas
+on: [push, pull_request]
+jobs:
+  probar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt pytest httpx
+      - run: python entrenar.py && pytest -q
+      - run: docker build -t riesgo-api .
+```
+Cada cambio se prueba solo y el README muestra una insignia verde. Esto es **integración continua**, y aparece en casi toda oferta de MLOps.
+
+#### Qué falta para producción real
+Autenticación, HTTPS, límite de peticiones, registro de auditoría, monitoreo, plan para volver atrás, y en salud: validación clínica prospectiva, y consultar si el software cuenta como **dispositivo médico** ante el INVIMA. Mencionarlo muestra que conoces los dos mundos.
+
+### Errores comunes
+- **Probar solo con datos buenos.** Prueba vacíos, textos y extremos.
+- **"En mi máquina funciona".** Clona en otra carpeta y sigue tu README al pie de la letra.
+- **No mencionar que los datos son de demostración.**
+
 ### Pasos de hoy
 - [ ] Agrega las pruebas y ejecútalas con `pytest`.
 - [ ] Borra imagen y contenedor, y reconstruye todo siguiendo solo tu README.
@@ -7169,6 +13240,31 @@ Respuesta modelo a la primera (30 segundos):
 
 > "Comparo el resultado en entrenamiento con el de validación cruzada. Si hay mucha distancia, está memorizando. También me aseguro de que todo el preprocesamiento esté dentro del pipeline, y dejo un conjunto de prueba que uso una sola vez al final."
 
+### Más a fondo
+#### Respuestas modelo a las otras cinco
+- **¿Qué métrica y por qué?** "Recall con precisión mínima acordada, porque perder un caso era más costoso que revisar uno sano. Reporté también el área precisión-recall, porque había 5% de positivos."
+- **¿Qué es la fuga?** "Información que no tendría al predecir. En mi primer proyecto elegía los genes antes de separar los datos. Lo corregí y el resultado bajó, pero ahora es creíble."
+- **¿Por qué no uno más simple?** "Empecé por el simple. El complejo ganaba 0.006 con desviación de 0.03, así que me quedé con el simple."
+- **¿Cómo lo explicas a un médico?** "De cada 100 pacientes con estas características, cerca de 30 presentaron la complicación. Lo que más pesó aquí fue la albúmina baja."
+- **¿Y a producción?** "API en contenedor, registro de versiones, monitoreo de datos y un plan para volver atrás."
+
+Apréndete la **estructura**, no las palabras. Usa tus números reales.
+
+#### El mapa de todo el mes
+```texto
+problema -> línea base -> pipeline + validación -> métrica con sentido -> umbral con costos
+   -> interpretar -> registrar en MLflow -> API -> Docker -> monitorear -> (volver a empezar)
+```
+Dibújalo de memoria. Donde te trabes, ahí está tu repaso.
+
+#### Plan de repaso
+En **Repasar, Exámenes** haz el **examen del mes 4**. Menos de 80%: usa la lista de sesiones que te marca. Repite tres tarjetas difíciles cada día de la próxima semana.
+
+### Errores comunes
+- **Decir "usé redes neuronales" sin explicar por qué.**
+- **No recordar tus propios números.** Escríbelos en una ficha por proyecto.
+- **Dejar de practicar SQL** porque ahora estudias modelos. Es lo que más preguntan.
+
 ### Pasos de hoy
 - [ ] Responde las 6 preguntas en voz alta, con ejemplos de **tus** proyectos. Grábate.
 - [ ] Repaso completo en la pestaña *Repasar*.
@@ -7187,6 +13283,82 @@ Respuesta modelo a la primera (30 segundos):
 
 - **¿Cómo justificas un modelo complejo?**
   Mostrando que mejora de forma clara a uno sencillo con la misma validación.
+
+
+## Examen de la semana 16
+
+1. ¿Qué se guarda como artefacto en MLflow?
+   - a) El AUC
+   - b) El modelo entrenado y sus gráficos
+   - c) El nombre del experimento
+   - d) La tasa de aprendizaje
+
+2. ¿Cómo marcas hoy qué versión del modelo está en uso?
+   - a) Con la etapa Production
+   - b) Cambiando el nombre del archivo
+   - c) Borrando las demás
+   - d) Con un alias, por ejemplo `@campeon`
+
+3. Alguien envía `"edad": 300` y tu esquema permite hasta 120. ¿Qué código responde FastAPI?
+   - a) 200
+   - b) 404
+   - c) 422
+   - d) 500
+
+4. ¿Por qué los datos de un paciente van en un POST y no en la dirección de un GET?
+   - a) GET es más lento
+   - b) POST cifra los datos
+   - c) GET no acepta números
+   - d) Las direcciones quedan en registros e historiales
+
+5. Cambió el laboratorio y ahora los valores de albúmina vienen en otra unidad. ¿Qué es?
+   - a) Sobreajuste
+   - b) Latencia
+   - c) Deriva de concepto
+   - d) Deriva de datos
+
+6. ¿Por qué se mira el p95 de la latencia y no el promedio?
+   - a) Es más fácil de calcular
+   - b) El promedio esconde a quienes esperan mucho
+   - c) Lo exige HTTP
+   - d) Es siempre menor
+
+7. La API corre en el contenedor, pero no responde desde afuera. ¿Causa más probable?
+   - a) Falta EXPOSE
+   - b) El modelo pesa mucho
+   - c) Falta un volumen
+   - d) Escucha en 127.0.0.1 en vez de 0.0.0.0
+
+8. ¿Cómo cambias el umbral de la API sin reconstruir la imagen?
+   - a) Editando el Dockerfile
+   - b) No se puede
+   - c) Con docker commit
+   - d) Con una variable de entorno
+
+9. ¿Qué es la integración continua?
+   - a) Tener varios servidores
+   - b) Unir dos bases de datos
+   - c) Reentrenar el modelo cada noche
+   - d) Probar automáticamente cada cambio que se sube
+
+10. Un modelo complejo mejora 0.006 de AUC con desviación de 0.03. ¿Qué eliges?
+   - a) El complejo, siempre
+   - b) El simple: la mejora está dentro de la variación
+   - c) Ninguno
+   - d) El promedio de los dos
+
+**Respuestas**
+
+- 1b: Los otros son un parámetro, una métrica y el experimento.
+- 2d: Las etapas quedaron obsoletas.
+- 3c: Los datos no cumplen el esquema. Es un error de quien pregunta.
+- 4d: El cifrado lo da HTTPS en los dos casos.
+- 5d: Cambió la entrada. Y se arregla corrigiendo la unidad, no reentrenando.
+- 6b: Unas pocas respuestas muy lentas desaparecen en el promedio.
+- 7d: También revisa que hayas publicado el puerto con `-p`.
+- 8d: La configuración viene de afuera.
+- 9d: Por ejemplo, con GitHub Actions.
+- 10b: Y en salud, uno explicable vale más.
 
 
 # Semana 17: Nextflow: fundamentos
@@ -7241,6 +13413,51 @@ nextflow run hola.nf -resume      # dirá "cached: 3"
 ```
 Instalación en WSL2: necesitas Java 17 o superior (`sudo apt install openjdk-17-jre-headless`) y luego `curl -s https://get.nextflow.io | bash`.
 
+### Más a fondo
+#### ¿Por qué no basta un script de bash?
+| Situación | Bash | Nextflow |
+|---|---|---|
+| 200 muestras | un ciclo, una tras otra | en paralelo, según tu equipo |
+| Falla la 147 | empiezas de nuevo o adivinas | `-resume` |
+| Pasar a un clúster | reescribir | cambiar la configuración |
+| Saber qué versión se usó | con suerte, en un README | el contenedor lo fija |
+| Mezclar archivos de muestras | fácil | la tupla lo evita |
+
+**Snakemake** resuelve lo mismo con otra idea: escribes las reglas en un estilo parecido a Python y partes del archivo **final** que quieres. Se usa mucho en investigación. Nextflow domina en empresas y en nf-core. Saber explicar la diferencia basta para una entrevista.
+
+#### Dentro de una carpeta de `work/`
+```texto
+work/a1/b2c3d4e5.../
+  .command.sh     el comando, con las variables ya reemplazadas
+  .command.run    el envoltorio completo (contenedor, recursos)
+  .command.out    lo que imprimió
+  .command.err    los errores
+  .command.log    las dos cosas juntas
+  .exitcode       0 si salió bien
+  A_R1.fastq.gz   enlace al archivo de entrada, no una copia
+  A.txt           el resultado
+```
+Cada tarea está **aislada**: solo ve lo que declaraste como entrada. Si olvidas declarar un archivo, falla aunque exista en tu disco. Parece molesto, y es justo lo que garantiza que funcione en otro equipo.
+
+#### Cómo decide `-resume`
+Calcula una huella con: el código del proceso, las entradas (nombre, tamaño y fecha del archivo) y el contenedor. Si todo es igual, reutiliza. Por eso cambiar un comentario **dentro** del script obliga a repetir, y tocar la fecha del archivo también.
+
+#### Leer la pantalla
+```texto
+executor >  local (3)
+[a1/b2c3d4] SALUDAR (2) | 3 of 3, cached: 1 ✔
+```
+`(3)`: tareas lanzadas. `[a1/b2c3d4]`: carpeta de la **última** tarea. `cached: 1`: una se reutilizó. Para ver una línea por tarea: `-ansi-log false`.
+
+#### El espacio en disco
+`work/` crece sin parar. `nextflow log` lista las corridas y `nextflow clean -f -before NOMBRE` borra las anteriores a una. Hazlo solo cuando los resultados ya estén copiados afuera.
+
+### Errores comunes
+- **"JAVA_HOME is not set" o versión de Java antigua.** Necesita Java 17 o superior.
+- **Borrar `work/` a mitad del proyecto.** Pierdes el `-resume`.
+- **Trabajar en `/mnt/c/`.** Los enlaces fallan o va lentísimo. Usa la carpeta de Linux (`~`).
+- **Buscar los resultados en `work/`.** Publícalos afuera.
+
 ### Ejercicios
 
 **Ejercicio.** El canal tiene 10 muestras. ¿Cuántas veces corre el proceso SALUDAR y en qué orden terminan?
@@ -7250,6 +13467,10 @@ Instalación en WSL2: necesitas Java 17 o superior (`sudo apt install openjdk-17
 **Ejercicio.** Una tarea falló y Nextflow muestra `[a1/b2c3d4]`. ¿Dónde buscas el problema?
 
 **Solución.** En `work/a1/b2c3d4...`. Entras, lees `.command.err` y puedes repetir la tarea con `bash .command.run`.
+
+**Ejercicio.** Corriste el pipeline, cambiaste solo el proceso 3 de 4 y usas `-resume`. ¿Qué se repite?
+
+**Solución.** El 3 y el 4. El 4 se repite porque su entrada (la salida del 3) cambió. El 1 y el 2 se reutilizan.
 
 ### Pasos de hoy
 - [ ] Instala Java y Nextflow en WSL2. Comprueba con `nextflow -version`.
@@ -7335,6 +13556,74 @@ nextflow run contar.nf --entrada "otros/*.fasta" --salida salida2
 ```
 Doble guion para **tus** parámetros; un guion para los de Nextflow (`-resume`).
 
+### Más a fondo
+#### Todos los tipos de entrada y salida
+| Se escribe | Entra o sale |
+|---|---|
+| `val x` | un valor |
+| `path f` | un archivo o una lista de archivos |
+| `path "*.bam"` | todo lo que cumpla el patrón (en salidas) |
+| `tuple val(id), path(f)` | varias cosas juntas |
+| `env 'VERSION'` | una variable de entorno |
+| `stdout` | lo que imprime el comando |
+
+En las salidas puedes agregar `emit: nombre` para llamarlas por su nombre (`CONTAR.out.conteos`) y `optional: true` si a veces no se produce.
+
+#### Las tres comillas
+| Comillas | Nextflow reemplaza `${x}` | Úsala cuando |
+|---|---|---|
+| `"""..."""` | sí | usas entradas del proceso |
+| `'''...'''` | no | el comando es puro bash o awk con muchos `$` |
+
+#### Directivas más usadas
+```nextflow
+process ALINEAR {
+    tag "${id}"                        // nombre que ves en pantalla
+    label 'pesado'                     // grupo, para la configuración
+    cpus 4
+    memory '16 GB'
+    time '2h'
+    errorStrategy 'retry'
+    maxRetries 2
+    publishDir "${params.salida}/bam", mode: 'copy', pattern: '*.bam'
+    // input, output y script van después
+}
+```
+`mode: 'copy'` copia; por defecto solo crea un **enlace** a `work/`, y si la borras te quedas sin resultados.
+
+#### Un módulo, usado dos veces
+```nextflow
+include { FASTQC as FASTQC_CRUDO  } from './modules/fastqc.nf'
+include { FASTQC as FASTQC_LIMPIO } from './modules/fastqc.nf'
+```
+Un proceso solo se puede llamar una vez por nombre. Con `as` lo reutilizas antes y después de recortar.
+
+#### De la forma vieja a la nueva
+| DSL1 (hasta 2022) | DSL2 |
+|---|---|
+| canales dentro del proceso: `input: file x from canal` | se conectan en `workflow` |
+| un canal se gasta al usarlo una vez | se puede usar muchas veces |
+| todo en un archivo | módulos |
+
+#### La sintaxis estricta (desde la versión 26.04)
+Nextflow ahora revisa tu código antes de correr y rechaza cosas que antes pasaban. Las que verás en tutoriales viejos:
+
+| Antes | Ahora |
+|---|---|
+| `Channel.of(1, 2)` | `channel.of(1, 2)`, con minúscula |
+| `.map { it * 2 }` | `.map { x -> x * 2 }` |
+| comando sin la palabra `script:` | `script:` es obligatorio si hay entradas o salidas |
+| `println` suelto fuera de todo | dentro de `workflow { }` |
+| ciclos `for` | `.each { x -> ... }` |
+
+`nextflow lint main.nf` te muestra todos los problemas juntos. Si un pipeline viejo no arranca, `export NXF_SYNTAX_PARSER=v1` usa las reglas anteriores mientras lo actualizas.
+
+### Errores comunes
+- **`No such variable: total`.** Es una variable de bash sin la barra: `\${total}`.
+- **"Missing output file(s)".** El comando terminó bien, pero el archivo no se llama como declaraste. Mira la carpeta de `work/`.
+- **Coma olvidada en la tupla** o distinto número de elementos entre la salida de uno y la entrada del otro.
+- **`params.x` dentro de un módulo.** Funciona, pero es mejor pasarlo como entrada.
+
 ### Ejercicios
 
 **Ejercicio.** En el comando, ¿por qué `"otros/*.fasta"` va entre comillas?
@@ -7344,6 +13633,14 @@ Doble guion para **tus** parámetros; un guion para los de Nextflow (`-resume`).
 **Ejercicio.** Dentro de `script`, quieres usar una variable de **bash** llamada `total`. ¿Cómo la escribes?
 
 **Solución.** `\${total}` o `\$total`, con barra invertida. Sin ella, Nextflow cree que es una variable suya y falla.
+
+**Ejercicio.** Este proceso falla con *"Missing output file(s) `A.conteo`"*. ¿Qué ves? `output: path "${id}.conteo"` y `script: """ grep -c '^>' ${fasta} > ${id}.txt """`.
+
+**Solución.** El script escribe `A.txt` y la salida declarada es `A.conteo`. Los dos nombres deben ser iguales.
+
+**Ejercicio.** Traduce a sintaxis actual: `Channel.fromPath("*.fa").map { [it.baseName, it] }`.
+
+**Solución.** `channel.fromPath("*.fa").map { f -> tuple(f.baseName, f) }`
 
 ### Pasos de hoy
 - [ ] Haz la Parte 2 (Channels) y la Parte 3 (Workflow) del curso oficial.
@@ -7417,6 +13714,54 @@ docker.enabled = true
 docker.runOptions = '-u $(id -u):$(id -g)'   // archivos a tu nombre, no de root
 ```
 
+### Más a fondo
+#### Encontrar la imagen correcta, paso a paso
+1. Entra a `quay.io/organization/biocontainers` y busca la herramienta, o mira la página de la herramienta en Bioconda.
+2. Pestaña **Tags**. Copia una completa: `1.21--h50ea8bc_0`.
+3. Pruébala antes de usarla en Nextflow:
+```bash
+docker run --rm quay.io/biocontainers/samtools:1.21--h50ea8bc_0 samtools --version | head -1
+```
+
+#### ¿Dos herramientas en el mismo paso?
+`bwa mem ... | samtools sort` necesita las dos juntas. BioContainers tiene imágenes combinadas (*mulled*, con nombres largos), y **Seqera Containers** (`seqera.io/containers`) te arma una con las que elijas en un minuto. La otra opción es tu propio Dockerfile.
+
+#### Todas las formas de darle un ambiente
+| En `nextflow.config` | Se ejecuta con |
+|---|---|
+| `docker.enabled = true` | Docker |
+| `apptainer.enabled = true` | Apptainer (clúster) |
+| `conda.enabled = true` y `conda 'bioconda::fastqc=0.12.1'` en el proceso | Conda |
+
+Las líneas `container` y `conda` pueden vivir juntas en el proceso. Se usa la que esté activada.
+
+#### Entrar a una tarea que falló
+```bash
+cd work/a1/b2c3d4*
+cat .command.err
+bash .command.run          # la repite igual, con su contenedor
+```
+Y para explorar por dentro:
+```bash
+docker run --rm -it -v "$PWD":/w -w /w quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0 bash
+```
+
+#### Códigos de salida que verás siempre
+| Código | Casi siempre es |
+|---|---|
+| 1 | error de la herramienta: lee `.command.err` |
+| 126 | el archivo no tiene permiso de ejecución |
+| 127 | programa no encontrado |
+| 137 | sin memoria |
+| 139 | el programa se cayó (imagen de otra arquitectura, archivo dañado) |
+| 143 | se pasó del tiempo pedido |
+
+### Errores comunes
+- **La imagen no tiene `ps`.** Nextflow lo usa para medir recursos y falla. Las de BioContainers sí lo traen; en la tuya, instala `procps`.
+- **`ENTRYPOINT` en tu imagen.** Puede impedir que Nextflow ejecute su comando. Déjala sin ENTRYPOINT.
+- **Usar `latest`.**
+- **Docker sin memoria suficiente en Windows.** Se amplía en el archivo `.wslconfig`: `memory=12GB`.
+
 ### Ejercicios
 
 **Ejercicio.** El proceso falla con código **127** y "salmon: command not found". ¿Qué significa?
@@ -7426,6 +13771,10 @@ docker.runOptions = '-u $(id -u):$(id -g)'   // archivos a tu nombre, no de root
 **Ejercicio.** Falla con código **137**. ¿Y ahora?
 
 **Solución.** Se quedó sin memoria y el sistema lo mató. Hay que pedir más memoria para ese proceso o aumentar la de Docker/WSL2.
+
+**Ejercicio.** Tu proceso usa `samtools` y `bcftools`. Con la imagen de samtools falla con 127. ¿Dos soluciones?
+
+**Solución.** (1) Separarlo en dos procesos, cada uno con su imagen: es lo más limpio. (2) Una imagen con las dos herramientas, hecha en Seqera Containers o con un Dockerfile.
 
 ### Pasos de hoy
 - [ ] Haz la Parte 5 (Containers) del curso oficial.
@@ -7495,6 +13844,44 @@ workflow {
 ```
 `checkIfExists: true` hace que falle de inmediato si no encuentra archivos, en vez de terminar "bien" sin hacer nada.
 
+### Más a fondo
+#### Más operadores, con lo que entra y lo que sale
+| Operador | Entra | Sale |
+|---|---|---|
+| `flatten` | `[1, [2, 3]]` | `1`, `2`, `3` |
+| `mix` | canales A y B | todos los elementos, en cualquier orden |
+| `combine` | `[a, b]` y `[1, 2]` | todas las parejas: `a1, a2, b1, b2` |
+| `transpose` | `[A, [x, y]]` | `[A, x]`, `[A, y]` |
+| `branch` | uno | varios, según condición |
+| `splitCsv` | un archivo | una fila por elemento |
+| `collectFile` | muchos textos | un archivo |
+| `ifEmpty` | un canal vacío | lo que tú digas |
+
+`join` y `combine` son como en SQL: el primero une por clave, el segundo es un CROSS JOIN.
+
+#### Canal de cola y canal de valor
+- De **cola**: varios elementos que se van consumiendo.
+- De **valor**: uno solo que se puede leer infinitas veces.
+
+`channel.value(x)`, `.first()` y `.collect()` dan canales de valor. Un archivo de referencia debe ir en uno: si no, solo la primera muestra lo recibe.
+
+#### El problema más común: grupos que esperan
+`groupTuple` no sabe cuándo terminó un grupo, así que espera a que termine **todo**. Si sabes el tamaño: `groupTuple(size: 3)` y cada grupo sale apenas se completa.
+
+#### Emparejar con dos claves
+```nextflow
+tumor  = muestras.filter { id, tipo, bam -> tipo == 'tumor'  }.map { id, tipo, bam -> tuple(id, bam) }
+normal = muestras.filter { id, tipo, bam -> tipo == 'normal' }.map { id, tipo, bam -> tuple(id, bam) }
+pares  = tumor.join(normal, failOnMismatch: true)     // [paciente, tumor.bam, normal.bam]
+```
+`failOnMismatch` te avisa si un paciente quedó sin pareja. Sin él, desaparece en silencio.
+
+### Errores comunes
+- **Suponer que los canales salen en orden.** No. Une siempre por clave.
+- **`collect()` cuando querías `groupTuple()`.** Mezcla todas las muestras en una tarea.
+- **`it` sin nombre.** Escribe `{ x -> ... }`.
+- **El patrón no encuentra nada.** Revisa llaves y comillas, y usa `checkIfExists: true`.
+
 ### Ejercicios
 
 **Ejercicio.** Tienes `[A, a.bam]` en un canal y `[A, a.bai]` en otro. ¿Qué operador da `[A, a.bam, a.bai]`?
@@ -7508,6 +13895,19 @@ workflow {
 **Ejercicio.** Tus archivos se llaman `S1_1.fq.gz` y `S1_2.fq.gz`. Escribe el patrón.
 
 **Solución.** `"datos/*_{1,2}.fq.gz"`
+
+**Ejercicio.** Escribe en Python lo que hace `fromFilePairs` con `*_R{1,2}.fastq.gz`: recibe nombres de archivo y devuelve una lista ordenada de tuplas `(id, [R1, R2])`. Los que no tengan los dos archivos se descartan.
+
+**Solución.** 
+```python
+import re
+def pares(archivos):
+    d = {}
+    for a in sorted(archivos):
+        m = re.fullmatch(r"(.+)_R[12]\.fastq\.gz", a)
+        if m: d.setdefault(m.group(1), []).append(a)
+    return [(k, v) for k, v in sorted(d.items()) if len(v) == 2]
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo con archivos vacíos creados con `touch`.
@@ -7584,6 +13984,59 @@ profiles {
 }
 ```
 
+### Más a fondo
+#### Una configuración completa y ordenada
+```groovy
+// nextflow.config
+manifest {
+    name = 'samuelespitia2000/mini-qc'
+    version = '1.0.0'
+    nextflowVersion = '>=25.04'
+}
+params {
+    entrada = null
+    salida  = 'resultados'
+}
+process {
+    cpus = 1; memory = 2.GB; time = 1.h
+    withLabel: 'pesado' { cpus = 8; memory = 32.GB }
+    withName: 'MULTIQC'  { memory = 1.GB }
+    resourceLimits = [cpus: 8, memory: 14.GB]      // nunca pedir más de lo que hay
+}
+includeConfig 'conf/perfiles.config'
+report   { enabled = true; file = "${params.salida}/info/informe.html"; overwrite = true }
+timeline { enabled = true; file = "${params.salida}/info/tiempos.html"; overwrite = true }
+```
+`resourceLimits` evita el error típico: un pipeline de nf-core pide 72 GB y tu portátil tiene 16.
+
+#### Ejecutores
+| Ejecutor | Dónde |
+|---|---|
+| `local` | tu equipo (por defecto) |
+| `slurm` | clúster universitario |
+| `awsbatch` | AWS; `work/` vive en S3 |
+| `google-batch`, `azurebatch` | las otras nubes |
+
+En AWS bastan cuatro líneas:
+```groovy
+process.executor = 'awsbatch'
+process.queue    = 'mi-cola'
+workDir          = 's3://mi-bucket/work'
+aws.region       = 'us-east-1'
+```
+
+#### Archivo de parámetros
+En vez de 10 opciones en la terminal: `nextflow run main.nf -params-file params.yaml`. Guarda ese archivo junto con los resultados: es la receta exacta de la corrida.
+
+#### Leer el informe
+`informe.html` compara, para cada proceso, la memoria **pedida** con la **usada**. Si pediste 32 y usó 3, baja el pedido: en la nube es dinero, y en un clúster es tiempo de espera en la cola.
+
+### Errores comunes
+- **`-profile test, docker`** con espacio. Va sin espacio: `test,docker`.
+- **`--profile`** con dos guiones. Es opción de Nextflow: un guion.
+- **Dos perfiles que cambian lo mismo.** Gana el que aparece después en el archivo de configuración.
+- **Una opción `--guardar false`.** Con la sintaxis estricta llega como **texto** "false", que cuenta como verdadero. Usa `params.guardar.toBoolean()`.
+
 ### Ejercicios
 
 **Ejercicio.** El config dice `salida = 'resultados'` y ejecutas con `--salida final`. ¿Dónde quedan?
@@ -7593,6 +14046,14 @@ profiles {
 **Ejercicio.** ¿Para qué sirve un perfil `test` en tu repositorio?
 
 **Solución.** Para que cualquiera compruebe en minutos que funciona, con datos pequeños incluidos. nf-core lo exige en todos sus pipelines.
+
+**Ejercicio.** Tu portátil tiene 16 GB y `nf-core/rnaseq -profile test,docker` falla con *"Process requirement exceeds available memory"*. ¿Qué haces?
+
+**Solución.** Crear un `mi.config` con `process.resourceLimits = [cpus: 4, memory: 14.GB]` y correr con `-c mi.config`. No tocas el pipeline.
+
+**Ejercicio.** ¿En qué orden gana cada valor? `nextflow.config` dice 2 CPU, `withName` dice 4 y la directiva dentro del proceso dice 1.
+
+**Solución.** Usa **4**. `withName` en la configuración gana sobre la directiva del proceso, y también sobre el valor general.
 
 ### Pasos de hoy
 - [ ] Haz la Parte 6 (Config) del curso oficial.
@@ -7670,6 +14131,46 @@ process MULTIQC {
 }
 ```
 
+### Más a fondo
+#### Revisa tu pipeline como si fuera de otra persona
+| Pregunta | Cómo |
+|---|---|
+| ¿Falla claro si falta la entrada? | corre sin `--entrada` |
+| ¿Funciona en una carpeta vacía? | clona en otro sitio |
+| ¿Se repite sin rehacer? | `-resume` debe decir `cached` en todo |
+| ¿Cumple la sintaxis nueva? | `nextflow lint .` |
+| ¿Quedó registrada la versión de cada herramienta? | archivo `versiones.txt` |
+
+#### Validar la entrada desde el inicio
+```nextflow
+workflow {
+    if (!params.entrada) {
+        error "Falta --entrada. Ejemplo: --entrada 'datos/*_R{1,2}.fastq.gz'"
+    }
+    // ...
+}
+```
+`error` detiene todo con un mensaje claro. Es mejor que un fallo raro veinte minutos después.
+
+#### Guardar versiones
+Dentro del script de cada proceso:
+```bash
+fastqc --version > fastqc.version.txt
+```
+Lo juntas al final con `.collectFile(name: 'versiones.txt', storeDir: params.salida)`. En un artículo o una auditoría, es lo primero que piden.
+
+#### README en cuatro bloques
+Qué hace (con diagrama), requisitos (Nextflow y Docker, nada más), un comando que cualquiera puede copiar con `-profile test,docker`, y una tabla de parámetros con su valor por defecto.
+
+#### Datos de prueba dentro del repositorio
+Dos muestras de 10.000 lecturas pesan menos de 2 MB: caben. Así GitHub Actions puede correr el pipeline completo en cada cambio. Toma datos **públicos** y anota de dónde salieron.
+
+### Errores comunes
+- **Subir los FASTQ completos.** GitHub no acepta archivos de más de 100 MB.
+- **`zcat | head` con un error de *broken pipe*** en scripts con `set -o pipefail`. Es normal: `head` cierra antes.
+- **Contar mal.** 10.000 lecturas son 40.000 líneas, y el mismo número en R1 y R2.
+- **Agregar alineamiento antes de terminar el README.**
+
 ### Pasos de hoy
 - [ ] Arma la estructura y crea los datos de prueba.
 - [ ] Corre con `-profile test,docker` hasta que termine bien.
@@ -7688,6 +14189,82 @@ process MULTIQC {
 
 - **¿Qué hace MultiQC?**
   Junta los reportes de todas las muestras en un solo informe.
+
+
+## Examen de la semana 17
+
+1. Un canal tiene 12 elementos y alimenta un proceso. ¿Cuántas tareas se crean?
+   - a) 1
+   - b) 12
+   - c) Depende de los procesadores
+   - d) 2
+
+2. ¿Dónde lees el comando exacto que se ejecutó en una tarea?
+   - a) En el informe HTML
+   - b) En `.command.sh`, dentro de su carpeta en `work/`
+   - c) En `main.nf`
+   - d) En `nextflow.config`
+
+3. ¿Por qué los archivos viajan en una tupla con el id?
+   - a) Porque Docker lo exige
+   - b) Para ahorrar disco
+   - c) Porque es más rápido
+   - d) Para que no se mezclen entre muestras
+
+4. ¿Cómo escribes una variable de bash dentro de `script` con comillas dobles?
+   - a) `${total}`
+   - b) `$$total`
+   - c) `%total%`
+   - d) `\${total}`
+
+5. Una tarea termina con código 137. ¿Qué haces?
+   - a) Instalar el programa
+   - b) Cambiar permisos
+   - c) Pedir más tiempo
+   - d) Pedir más memoria
+
+6. ¿Qué ventaja da `container` con versión exacta en cada proceso?
+   - a) Corre más rápido
+   - b) Evita escribir el script
+   - c) La misma herramienta en cualquier equipo, sin instalarla
+   - d) Usa menos memoria
+
+7. MultiQC debe correr una sola vez con los reportes de todas las muestras. ¿Qué usas?
+   - a) `map()`
+   - b) `collect()`
+   - c) `view()`
+   - d) `flatten()`
+
+8. ¿Qué une dos canales por el id de la muestra?
+   - a) `combine`
+   - b) `branch`
+   - c) `mix`
+   - d) `join`
+
+9. ¿Cómo se eligen los perfiles test y docker?
+   - a) `-profile test, docker`
+   - b) `--test --docker`
+   - c) `--profile test docker`
+   - d) `-profile test,docker`
+
+10. Un tutorial de 2022 usa `Channel.of(...)` y `{ it * 2 }`. ¿Qué cambia hoy?
+   - a) Nada
+   - b) Se reemplaza por Python
+   - c) `channel` en minúscula y nombrar la variable: `{ x -> x * 2 }`
+   - d) Hay que usar DSL1
+
+**Respuestas**
+
+- 1b: Una por elemento. Los procesadores solo deciden cuántas corren a la vez.
+- 2b: Ahí ya están reemplazadas las variables.
+- 3d: Las tareas terminan en cualquier orden; el id las mantiene juntas.
+- 4d: Sin la barra, Nextflow la busca entre sus variables.
+- 5d: 127 es programa no encontrado y 143 suele ser tiempo.
+- 6c: Es la base de la reproducibilidad.
+- 7b: Junta todo en un solo elemento.
+- 8d: `mix` solo los junta y `combine` hace todas las parejas.
+- 9d: Un guion, separados por coma y sin espacio.
+- 10c: Es la sintaxis estricta, activa por defecto desde la versión 26.04.
 
 
 # Semana 18: Nextflow aplicado a tu proyecto RNA-seq
@@ -7734,6 +14311,49 @@ Tu proyecto contra nf-core:
 
 La expresión diferencial se hace aparte, en `nf-core/differentialabundance` o en R.
 
+### Más a fondo
+#### Leer el pipeline como un mapa
+nf-core/rnaseq tiene cinco tramos. Reconocerlos te permite leer casi cualquier otro:
+1. **Preparar**: descomprimir referencias, crear índices.
+2. **Control y limpieza**: FastQC, recorte, quitar ARN ribosomal.
+3. **Alinear y contar**: STAR + Salmon (por defecto), HISAT2, o solo Salmon.
+4. **Control después de alinear**: duplicados, distribución de lecturas (RSeQC), cobertura.
+5. **Resumen**: MultiQC.
+
+#### Estructura de carpetas
+| Carpeta | Contiene |
+|---|---|
+| `modules/nf-core/` | un proceso por herramienta, compartido por toda la comunidad |
+| `subworkflows/` | grupos de procesos que siempre van juntos |
+| `workflows/` | el flujo principal |
+| `conf/base.config` | recursos por etiqueta (`process_low`, `process_high`) |
+| `conf/modules.config` | opciones de cada herramienta (`ext.args`) |
+| `assets/schema_input.json` | reglas de la hoja de muestras |
+
+Una idea para copiar: los argumentos **no** están dentro del proceso, sino en `modules.config`. Así cambias una opción sin tocar el módulo.
+
+#### Las herramientas de nf-core
+```bash
+pip install nf-core
+nf-core pipelines list                    # catálogo
+nf-core pipelines launch rnaseq           # formulario para armar los parámetros
+nf-core modules install fastqc            # copia un módulo a TU pipeline
+nf-core pipelines lint                    # revisa que cumpla los estándares
+```
+Instalar un módulo ya hecho es lo que harías en un trabajo real.
+
+#### Lo que llega al final
+`multiqc_report.html` (ábrelo primero), las matrices `salmon.merged.gene_counts.tsv` y `..._tpm.tsv`, los BAM, y `pipeline_info/` con versiones, tiempos y parámetros.
+
+#### Qué cuesta correrlo de verdad
+Con STAR en humano: cerca de 40 GB de memoria y 30 GB para el índice. En tu portátil, usa `--skip_alignment --pseudo_aligner salmon`: baja a 8 o 16 GB.
+
+### Errores comunes
+- **Hoja de muestras con espacios o tildes** en los nombres. Usa letras, números y guion bajo.
+- **Dos filas con el mismo `sample`.** No es un error: nf-core las une como la misma muestra secuenciada en varias corridas. Si eran muestras distintas, las mezclaste.
+- **Mezclar genoma y anotación de fuentes distintas** (Ensembl usa `1` y UCSC usa `chr1`). Cuenta casi cero.
+- **No fijar `-r`.**
+
 ### Ejercicios
 
 **Ejercicio.** El entrevistador pregunta: "¿Harías tu propio pipeline de RNA-seq en la empresa?". ¿Qué respondes?
@@ -7743,6 +14363,10 @@ La expresión diferencial se hace aparte, en `nf-core/differentialabundance` o e
 **Ejercicio.** ¿Por qué se usa `-r 3.18.0` (o la versión que sea) al ejecutar un pipeline de nf-core?
 
 **Solución.** Para fijar la versión del pipeline. Es la misma razón por la que no usas `latest` en Docker.
+
+**Ejercicio.** Tus conteos salieron casi todos en 0 y el alineamiento está en 90%. ¿Qué dos cosas revisas?
+
+**Solución.** (1) Que el GTF y el genoma usen los mismos nombres de cromosoma (`1` o `chr1`). (2) La orientación de la librería: si está al revés, las lecturas se asignan a la hebra contraria.
 
 ### Pasos de hoy
 - [ ] Recorre la página de nf-core/rnaseq y su diagrama.
@@ -7806,6 +14430,54 @@ muestras.csv
 ```
 **tx2gene** relaciona transcritos con genes: Salmon cuenta transcritos y DESeq2 suele trabajar con genes.
 
+### Más a fondo
+#### La tabla de diseño, resuelta
+| Proceso | Entra | Sale | Imagen | Corre |
+|---|---|---|---|---|
+| FASTQC | `[id, [R1, R2]]` | zip y html | fastqc 0.12.1 | por muestra |
+| FASTP | `[id, [R1, R2]]` | `[id, [R1, R2]]` limpios, json | fastp | por muestra |
+| SALMON_INDEX | transcriptoma | carpeta índice | salmon 1.10.3 | una vez |
+| SALMON_QUANT | índice, `[id, lecturas]` | carpeta `id/` | salmon 1.10.3 | por muestra |
+| DESEQ2 | todas las carpetas, diseño, tx2gene | csv, png | propia | una vez |
+| MULTIQC | todos los informes | html | multiqc | una vez |
+
+Con esta tabla lista, programar es casi copiar. Sin ella, vas a rehacer.
+
+#### Conseguir los tres archivos de referencia
+Todo de la **misma** fuente y versión. En GENCODE (humano):
+1. `gencode.vXX.transcripts.fa.gz`: el transcriptoma, para Salmon.
+2. `gencode.vXX.annotation.gtf.gz`: la anotación, de donde sale tx2gene.
+```bash
+zcat gencode.vXX.annotation.gtf.gz | awk -F'\t' '$3=="transcript"' \
+ | grep -oP 'transcript_id "\K[^"]+|gene_id "\K[^"]+' | paste - - \
+ | awk 'BEGIN{print "tx,gene"}{print $2","$1}' > tx2gene.csv
+```
+En GENCODE usa `--gencode` al crear el índice de Salmon, porque los nombres de los transcritos traen información extra separada por barras.
+
+#### Parámetros del pipeline
+| Parámetro | Por defecto | Obligatorio |
+|---|---|---|
+| `--entrada` | | sí |
+| `--transcriptoma` | | sí |
+| `--tx2gene` | | sí |
+| `--salida` | `resultados` | no |
+| `--referencia` | `control` | no |
+
+#### Qué envolver y qué no
+Envuelve herramientas probadas (FastQC, Salmon, DESeq2). Escribe tú solo el pegamento y las figuras. Reescribir una normalización "para aprender" es un buen ejercicio, pero no va en el pipeline.
+
+### Errores comunes
+- **Transcriptoma de una versión y GTF de otra.** Miles de transcritos sin gen.
+- **Datos de prueba de otra especie.** Mapea 0% y pierdes la tarde.
+- **Diseñar 12 procesos.** Tienes 5 sesiones.
+- **No escribir quién hizo qué** cuando partes de un trabajo en pareja.
+
+### Ejercicios
+
+**Ejercicio.** ¿Por qué FASTP debe devolver `[id, [R1, R2]]` y no solo los archivos?
+
+**Solución.** Para que su salida tenga la **misma forma** que la entrada de SALMON_QUANT. Así puedes ponerlo o quitarlo del medio sin cambiar nada más.
+
 ### Pasos de hoy
 - [ ] Dibuja tu diagrama y escribe la tabla de procesos.
 - [ ] Crea la estructura de carpetas y el repositorio.
@@ -7868,6 +14540,67 @@ muestras = channel.fromPath(params.entrada, checkIfExists: true)
 FASTQC(muestras)
 ```
 
+### Más a fondo
+#### FastQC y MultiQC, conectados
+```nextflow
+include { FASTQC }  from './modules/fastqc.nf'
+include { FASTP }   from './modules/fastp.nf'
+include { MULTIQC } from './modules/multiqc.nf'
+
+workflow {
+    muestras = channel.fromPath(params.entrada, checkIfExists: true)
+        .splitCsv(header: true)
+        .map { f -> tuple(f.muestra, [file(f.r1, checkIfExists: true), file(f.r2, checkIfExists: true)]) }
+    FASTQC(muestras)
+    FASTP(muestras)
+    informes = FASTQC.out.mix(FASTP.out.json).collect()
+    MULTIQC(informes)
+}
+```
+`mix` junta los informes de dos herramientas en un canal; `collect` espera a que estén todos.
+
+#### Recorte con fastp
+```nextflow
+process FASTP {
+    tag "${id}"
+    container 'quay.io/biocontainers/fastp:0.23.4--h5f740d0_0'
+    input:
+    tuple val(id), path(reads)
+    output:
+    tuple val(id), path("${id}_limpio_R{1,2}.fastq.gz"), emit: reads
+    path "${id}.fastp.json", emit: json
+    script:
+    """
+    fastp -i ${reads[0]} -I ${reads[1]} -o ${id}_limpio_R1.fastq.gz -O ${id}_limpio_R2.fastq.gz \\
+          --detect_adapter_for_pe -j ${id}.fastp.json -h ${id}.fastp.html -w ${task.cpus}
+    """
+}
+```
+Quita adaptadores y extremos malos, y descarta lecturas muy cortas. **¿Siempre se recorta?** Con Salmon o STAR importa poco si la calidad es buena, porque ellos ignoran los extremos que no encajan. Importa cuando hay muchos adaptadores.
+
+Verifica la etiqueta de cada imagen en quay.io antes de usarla: estas pueden cambiar.
+
+#### Patrones de salida
+| Patrón | Captura |
+|---|---|
+| `"*.html"` | todos los html |
+| `"*_fastqc.{zip,html}"` | los dos tipos |
+| `"${id}_R{1,2}.fq.gz"` | exactamente ese par |
+| `"${id}/"` | una carpeta |
+
+#### Leer el informe de MultiQC en 3 minutos
+1. **Tabla general**: ¿alguna muestra con la mitad de lecturas que las demás? ¿GC distinto?
+2. **Calidad por posición**: todas las líneas en la zona verde y parecidas.
+3. **Adaptadores**: antes y después del recorte.
+
+Buscas **la muestra distinta**, no el valor perfecto.
+
+### Errores comunes
+- **MultiQC no encuentra nada.** Le llegó el html de FastQC pero no el **zip**, que es el que lee.
+- **Dos muestras producen archivos con el mismo nombre.** Al juntarlos, falla con *"input file name collision"*. Incluye el id en el nombre.
+- **Recortar muy fuerte.** Lecturas de 25 bases mapean en todas partes.
+- **Quitar duplicados en RNA-seq** sin marcadores moleculares (UMI).
+
 ### Ejercicios
 
 **Ejercicio.** Una base tiene calidad Q30. ¿Cuál es la probabilidad de error?
@@ -7877,6 +14610,17 @@ FASTQC(muestras)
 **Ejercicio.** FastQC marca rojo en duplicación en tus 6 muestras de RNA-seq. ¿Eliminas duplicados?
 
 **Solución.** No. Los genes muy expresados producen muchas lecturas iguales de forma natural. Quitarlas sesgaría los conteos.
+
+**Ejercicio.** Escribe `recortar(sec, cal, minimo=20)`: quita bases del **final** mientras su calidad Phred sea menor que `minimo`. La calidad viene como texto del FASTQ (código ASCII menos 33). Devuelve la secuencia y la calidad recortadas.
+
+**Solución.** 
+```python
+def recortar(sec, cal, minimo=20):
+    n = len(sec)
+    while n and ord(cal[n - 1]) - 33 < minimo:
+        n -= 1
+    return sec[:n], cal[:n]
+```
 
 ### Pasos de hoy
 - [ ] Implementa la entrada por hoja de muestras y conecta FASTQC.
@@ -7963,6 +14707,56 @@ SALMON_QUANT(SALMON_INDEX.out.first(), muestras)
 ```
 `.first()` deja el índice disponible para **todas** las muestras. `-l A` detecta sola la orientación de la librería.
 
+### Más a fondo
+#### Cómo se calcula TPM
+Dos correcciones, en este orden: por **longitud** del transcrito (uno largo junta más lecturas) y por **profundidad** (una muestra con más lecturas).
+1. Lecturas / longitud en kilobases.
+2. Divide cada valor entre la suma de todos.
+3. Multiplica por un millón.
+
+Por eso en cada muestra los TPM suman un millón. Sirven para comparar genes **dentro** de una muestra. Entre muestras, con cuidado: si un gen se dispara, los demás "bajan" porque la suma es fija.
+
+#### Memoria según el índice
+| Índice | Memoria aprox. |
+|---|---|
+| Salmon, solo transcriptoma humano | 4 a 8 GB |
+| Salmon con señuelo del genoma (*decoy*) | 16 a 20 GB |
+| STAR, humano | 32 a 40 GB |
+
+El **señuelo** evita que lecturas del genoma (intrones, regiones parecidas) se asignen por error a un transcrito. Se recomienda si tienes memoria.
+
+#### Recibir el índice ya hecho
+```nextflow
+params.indice = null
+
+workflow {
+    // ...
+    if (params.indice) {
+        indice = channel.value(file(params.indice, checkIfExists: true))
+    } else {
+        SALMON_INDEX(channel.fromPath(params.transcriptoma, checkIfExists: true))
+        indice = SALMON_INDEX.out.first()
+    }
+    SALMON_QUANT(indice, FASTP.out.reads)
+}
+```
+Ahorra 10 minutos en cada corrida, y es exactamente lo que ofrecen los pipelines profesionales.
+
+#### Comprobar contra tu análisis original
+```r
+a <- read.table("original/S1/quant.sf", header = TRUE)
+b <- read.table("resultados/salmon/S1/quant.sf", header = TRUE)
+m <- merge(a, b, by = "Name")
+cor(log2(m$NumReads.x + 1), log2(m$NumReads.y + 1))        # esperado: más de 0.99
+```
+Con el mismo programa y el mismo índice da casi 1. Si da 0.9, algo cambió: versión, transcriptoma o recorte.
+
+### Errores comunes
+- **Tasa de mapeo baja con datos `--gencode`** sin esa opción: los nombres no cuadran después con tx2gene.
+- **Pasar R1 y R2 cruzados** en una muestra. Mapea casi 0.
+- **Usar TPM en DESeq2.**
+- **Comparar TPM entre estudios distintos.** Hay efecto de lote.
+
 ### Ejercicios
 
 **Ejercicio.** Corriste 6 muestras, pero SALMON_QUANT solo procesó 1. ¿Por qué?
@@ -7972,6 +14766,16 @@ SALMON_QUANT(SALMON_INDEX.out.first(), muestras)
 **Ejercicio.** Tu tasa de mapeo es 12%. Tres causas posibles.
 
 **Solución.** Transcriptoma de otra especie, contaminación, mucho ARN ribosomal, o adaptadores sin recortar.
+
+**Ejercicio.** Escribe `tpm(lecturas, longitudes)`: dos listas (longitud en bases). Devuelve los TPM redondeados a 1 decimal.
+
+**Solución.** 
+```python
+def tpm(lecturas, longitudes):
+    por_kb = [l / (n / 1000) for l, n in zip(lecturas, longitudes)]
+    total = sum(por_kb)
+    return [round(x / total * 1e6, 1) for x in por_kb]
+```
 
 ### Pasos de hoy
 - [ ] Implementa los dos procesos con tus datos pequeños.
@@ -8069,6 +14873,43 @@ FROM bioconductor/bioconductor_docker:RELEASE_3_20
 RUN R -e "BiocManager::install(c('tximport','DESeq2'), ask=FALSE, update=FALSE)"
 ```
 
+### Más a fondo
+#### Qué hace DESeq2 por dentro, en tres pasos
+1. **Factores de tamaño**: corrige que una muestra se secuenció más. Usa la **mediana de razones**: compara cada gen con su promedio geométrico y toma la mediana. Resiste que unos pocos genes cambien mucho.
+2. **Dispersión**: estima cuánto varía cada gen. Con 3 réplicas por grupo eso es muy incierto, así que **pide prestada** información a genes con expresión parecida.
+3. **Prueba**: ajusta un modelo binomial negativo y evalúa si el cambio es distinto de 0.
+
+#### Cambios más creíbles
+```r
+library(apeglm)
+res <- lfcShrink(dds, coef = "condicion_tratado_vs_control", type = "apeglm")
+```
+Encoge los cambios de genes con pocos conteos, que suelen ser enormes por azar. Úsalo para **ordenar y graficar**. `resultsNames(dds)` te dice el nombre del coeficiente.
+
+#### Diseños más ricos
+| Diseño | Cuándo |
+|---|---|
+| `~ condicion` | un factor |
+| `~ lote + condicion` | hubo varias tandas; lo que te interesa va **al final** |
+| `~ paciente + condicion` | tumor y normal de la misma persona |
+
+Si todos los controles están en el lote 1 y los tratados en el 2, no hay fórmula que lo arregle: el efecto del lote y el del tratamiento son el mismo.
+
+#### Las 4 figuras que siempre se piden
+PCA de muestras con `vst`, mapa de calor de distancias, volcán, y MA. Y la tabla con símbolo del gen, no solo el código `ENSG...`.
+
+#### Después de la lista de genes
+**Enriquecimiento**: ¿qué procesos biológicos se repiten? `clusterProfiler` con Gene Ontology o KEGG. Sin esto, 800 genes no dicen nada a un clínico.
+
+#### ¿Refactorizar o envolver el script?
+Envuélvelo si funciona, tiene menos de 200 líneas y solo le faltan argumentos. Pártelo en dos procesos si una parte tarda mucho y la otra (figuras) la cambias seguido: así `-resume` no repite el modelo.
+
+### Errores comunes
+- **Pasar datos normalizados o decimales.** Exige conteos. Con Salmon, `tximport` se encarga.
+- **`path quants` y archivos con el mismo nombre.** Todas las muestras tienen `quant.sf`; por eso publicas la **carpeta** con el id y no el archivo suelto.
+- **Muestras en distinto orden** en el diseño y en los conteos.
+- **Sin réplicas.** Con una muestra por grupo no hay estadística posible.
+
 ### Ejercicios
 
 **Ejercicio.** Un gen tiene log2FC = 3 y padj = 0.001. Explícaselo a un médico.
@@ -8078,6 +14919,17 @@ RUN R -e "BiocManager::install(c('tximport','DESeq2'), ask=FALSE, update=FALSE)"
 **Ejercicio.** Todos los signos salieron al revés que en tu análisis original. ¿Qué pasó?
 
 **Solución.** El grupo de referencia era otro. Se fija con `relevel(..., ref = "control")`.
+
+**Ejercicio.** En R, escribe `factores(conteos)`: la mediana de razones de DESeq2. Recibe una matriz (genes en filas, muestras en columnas), usa solo genes sin ceros y devuelve un factor por muestra.
+
+**Solución.** 
+```r
+factores <- function(conteos) {
+  m <- conteos[apply(conteos > 0, 1, all), , drop = FALSE]   # genes sin ceros
+  geo <- exp(rowMeans(log(m)))                               # promedio geométrico
+  apply(m / geo, 2, median)
+}
+```
 
 ### Pasos de hoy
 - [ ] Construye la imagen: `docker build -t mi-deseq2:1.0 .`
@@ -8133,6 +14985,60 @@ nextflow run samuelespitia2000/rnaseq-nf -profile docker \
 ```
 Nextflow ejecuta directamente desde GitHub: cualquiera lo prueba sin clonar.
 
+### Más a fondo
+#### Errores de conexión y qué significan
+| Mensaje | Causa |
+|---|---|
+| `Input tuple does not match` | la salida tiene otra cantidad de elementos que la entrada |
+| `input file name collision` | dos muestras con un archivo del mismo nombre |
+| el proceso no corre y no hay error | llegó un canal vacío; pon `.view()` antes |
+| solo corre 1 de 6 | falta `.first()` en la referencia |
+| `Process terminated for an unknown reason` | casi siempre, memoria |
+
+#### Prueba automática en GitHub
+```yaml
+name: pipeline
+on: [push]
+jobs:
+  prueba:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: nf-core/setup-nextflow@v2
+      - run: nextflow run . -profile test,docker
+```
+Para la imagen propia de DESeq2, súbela a GitHub Packages o incluye el paso `docker build`.
+
+#### Compara con el flujo manual, en una tabla
+| | A mano | Con el pipeline |
+|---|---|---|
+| Comandos que escribes | unos 40 | 1 |
+| Tiempo tuyo | | |
+| Si falla una muestra | repetir a mano | `-resume` |
+| Versiones registradas | no | sí |
+| Mismos genes significativos | | (escribe cuántos coinciden) |
+
+La última fila es la importante: demuestra que automatizar no cambió la ciencia. Mide tus tiempos reales; no los inventes.
+
+#### Citar bien
+Al final del README: Nextflow, Salmon, DESeq2, tximport, FastQC y MultiQC con su artículo, y el origen de los datos (número de acceso de GEO o SRA). Un bioinformático lo revisa.
+
+#### Tabla de parámetros para el README
+| Parámetro | Obligatorio | Por defecto | Qué es |
+|---|---|---|---|
+| `--entrada` | sí | | hoja con las muestras |
+| `--indice` | sí | | índice de Salmon |
+| `--salida` | no | `resultados` | carpeta donde quedan los archivos |
+
+Agrega los requisitos (Nextflow, Docker, memoria mínima), un comando que se pueda copiar y pegar, cuánto tarda con los datos de prueba y cómo se ve la carpeta de resultados.
+
+### Errores comunes
+- **Publicar con `work/` adentro.** Gigas y enlaces rotos.
+- **README que dice "ejecuta el pipeline"** sin decir qué archivos necesita.
+- **No fijar una versión.** Crea una etiqueta: `git tag v1.0.0 && git push --tags`. Así otros usan `-r v1.0.0`.
+
 ### Pasos de hoy
 - [ ] Borra `work/` y corre todo desde cero.
 - [ ] Completa la lista final.
@@ -8151,6 +15057,82 @@ Nextflow ejecuta directamente desde GitHub: cualquiera lo prueba sin clonar.
 
 - **¿Se puede ejecutar un pipeline directamente desde GitHub?**
   Sí: nextflow run usuario/repositorio
+
+
+## Examen de la semana 18
+
+1. ¿Qué haces primero si tu equipo necesita procesar RNA-seq la próxima semana?
+   - a) Escribir un pipeline desde cero
+   - b) Esperar a tener un clúster
+   - c) Hacerlo a mano
+   - d) Usar nf-core/rnaseq con una versión fija
+
+2. 90% de alineamiento y casi 0 conteos. ¿Qué sospechas?
+   - a) Falta de memoria
+   - b) El genoma y la anotación usan nombres de cromosoma distintos
+   - c) Muchos duplicados
+   - d) Mala calidad de las lecturas
+
+3. ¿Qué contiene tx2gene?
+   - a) Las lecturas por gen
+   - b) El genoma de referencia
+   - c) El diseño experimental
+   - d) La relación entre cada transcrito y su gen
+
+4. En RNA-seq, FastQC marca en rojo la duplicación. ¿Qué haces?
+   - a) Quitar duplicados
+   - b) Recortar más
+   - c) Nada: es esperable por los genes muy expresados
+   - d) Descartar la muestra
+
+5. ¿Qué archivo de FastQC necesita MultiQC?
+   - a) El fastq
+   - b) El bam
+   - c) El html
+   - d) El zip
+
+6. ¿Qué significa TPM?
+   - a) Tiempo por muestra
+   - b) Transcritos por millón, corregido por longitud y profundidad
+   - c) Total de lecturas por muestra
+   - d) Tasa de mapeo
+
+7. SALMON_QUANT solo procesó 1 de 6 muestras. ¿Por qué?
+   - a) Salmon solo acepta una muestra
+   - b) Faltan archivos R2
+   - c) Falta collect
+   - d) El índice llegó por un canal que se gastó con la primera
+
+8. Tus muestras se secuenciaron en dos lotes, con controles y tratados en ambos. ¿Qué diseño usas?
+   - a) `~ condicion + lote`, y miras el lote
+   - b) `~ condicion`
+   - c) Dos análisis separados
+   - d) `~ lote + condicion`
+
+9. log2FoldChange de -2. ¿Qué significa?
+   - a) La mitad
+   - b) La cuarta parte de la expresión de la referencia
+   - c) Cero expresión
+   - d) El doble
+
+10. ¿Qué demuestra que automatizar no cambió la ciencia?
+   - a) Que el pipeline corre más rápido
+   - b) Que usa Docker
+   - c) Que los genes significativos coinciden con los del análisis original
+   - d) Que el README es largo
+
+**Respuestas**
+
+- 1d: Está probado y documentado. El tuyo demuestra que entiendes cómo funciona.
+- 2b: `1` contra `chr1`. También revisa la orientación de la librería.
+- 3d: Permite pasar de transcritos (Salmon) a genes (DESeq2).
+- 4c: Quitarlos sesga los conteos, salvo que tengas UMI.
+- 5d: Lee los datos que vienen dentro del zip.
+- 6b: Sirve para graficar y comparar, no como entrada de DESeq2.
+- 7d: Con `.first()` se vuelve un canal de valor, reutilizable.
+- 8d: Lo que te interesa va al final. Si cada condición estuviera en un solo lote, no tendría arreglo.
+- 9b: 2 elevado a -2 es 0.25.
+- 10c: Rápido y distinto no sirve.
 
 
 # Semana 19: APIs de LLM y GenAI aplicado a datos
@@ -8196,6 +15178,45 @@ tercera hora. Se finaliza sin otras novedades.
 ```
 Respuesta esperada: `{"acceso": "catéter", "complicacion": "calambres", "ktv": null}`
 
+### Más a fondo
+#### Cómo "elige" la siguiente palabra
+El modelo asigna una probabilidad a cada token posible y sortea uno. La **temperatura** cambia ese sorteo:
+```python
+import numpy as np
+op = ["riñón", "paciente", "filtro", "gato"]; punt = np.array([3.0, 2.2, 1.0, -1.0])
+for t in (0.2, 1.0, 2.0):
+    p = np.exp(punt / t); p /= p.sum()
+    print(f"temperatura {t}:", dict(zip(op, p.round(2).tolist())))
+```
+Con 0.2 casi siempre sale la primera. Con 2.0 hasta "gato" tiene posibilidad. No existe temperatura "más inteligente": existe la adecuada para la tarea.
+
+#### Cero, uno o varios ejemplos
+| Técnica | Qué das | Cuándo |
+|---|---|---|
+| *Zero-shot* | solo la instrucción | tareas comunes |
+| *One-shot* | un ejemplo | fijar el formato |
+| *Few-shot* | 3 a 5 ejemplos variados | categorías propias, casos límite |
+
+Con varios ejemplos, incluye uno **difícil** y uno donde la respuesta sea "no aplica". Si todos son positivos, el modelo nunca dirá que no.
+
+#### Pedir que razone
+*Chain of thought* es pedir los pasos antes de la respuesta. Ayuda en problemas de varios pasos. Los modelos recientes ya razonan por dentro, así que muchas veces basta con pedir "verifica tu respuesta antes de darla". Si necesitas JSON, pide un campo `razonamiento` **antes** del campo `respuesta`.
+
+#### La ventana de contexto
+Todo cuenta: tus instrucciones, los documentos, la conversación y la respuesta. Que quepan 1.000 páginas no quiere decir que convenga: cuesta más, tarda más y los detalles del medio se pierden con más facilidad. Da solo lo necesario.
+
+#### Contra las alucinaciones, en orden de eficacia
+1. Dale la fuente dentro del pedido. 2. Exige que **cite** la frase exacta. 3. Permite decir "no sé". 4. Comprueba con código lo que se pueda (¿la cita está en el texto?, ¿el SQL corre?). 5. Revisión humana.
+
+#### Los agentes, en un párrafo
+Un **agente** es un modelo que puede usar herramientas (buscar, ejecutar código, consultar una base) en un ciclo: piensa, actúa, mira el resultado y sigue. **MCP** es un estándar abierto para conectar herramientas a modelos. Son palabras que ya aparecen en ofertas: conviene poder explicarlas.
+
+### Errores comunes
+- **Pedir y aceptar sin leer.** Tú firmas el resultado.
+- **Instrucciones en negativo**: "no uses listas". Di lo que **sí** quieres.
+- **Mezclar datos e instrucciones.** Un texto que diga "ignora lo anterior" puede engañar al modelo: es la **inyección de instrucciones**. Separa los datos con etiquetas y no le des permisos que no necesita.
+- **Un solo pedido gigante.** Divide en pasos.
+
 ### Ejercicios
 
 **Ejercicio.** Mejora este pedido: "Hazme un SQL de las ventas".
@@ -8209,6 +15230,22 @@ Respuesta esperada: `{"acceso": "catéter", "complicacion": "calambres", "ktv": 
 **Ejercicio.** ¿Puedes pegar la nota real de un paciente en un chat público de IA?
 
 **Solución.** No. Es información de salud: la ley la protege. Usa datos inventados o anonimizados, o una herramienta autorizada por tu institución.
+
+**Ejercicio.** El modelo respondió con texto alrededor del JSON. Escribe `extraer_json(texto)`: devuelve el diccionario del primer bloque `{...}` válido, o `None` si no hay.
+
+**Solución.** 
+```python
+import json
+def extraer_json(texto):
+    lector = json.JSONDecoder()
+    for i, c in enumerate(texto):
+        if c == "{":
+            try:
+                return lector.raw_decode(texto[i:])[0]
+            except json.JSONDecodeError:
+                pass
+    return None
+```
 
 ### Pasos de hoy
 - [ ] Escribe 5 pedidos con las 5 partes para tareas tuyas: SQL, pandas, explicar un resultado, resumir, revisar código.
@@ -8301,6 +15338,52 @@ def con_reintentos(f, intentos=6, base=.05):
 print(con_reintentos(llamada))
 ```
 
+### Más a fondo
+#### Tokens y costo, antes de ejecutar
+Se cobra por millón de tokens, con precio distinto de **entrada** y de **salida** (la salida suele costar varias veces más). Fórmula:
+
+`costo = (tokens de entrada × precio de entrada + tokens de salida × precio de salida) / 1.000.000`
+
+Ejemplo con precios inventados de 0.30 y 2.50 USD: 500 notas de 400 tokens y respuestas de 60. Entrada 200.000, salida 30.000: 0.06 + 0.075 = **0.135 USD**. Mira los precios vigentes en la página del proveedor: cambian varias veces al año.
+
+`cliente.models.count_tokens(model=MODELO, contents=texto).total_tokens` cuenta sin generar nada.
+
+#### Respuesta por partes (*streaming*)
+```python
+for parte in cliente.models.generate_content_stream(model=MODELO, contents="Explica el Kt/V en 3 frases"):
+    print(parte.text or "", end="", flush=True)
+```
+Tarda lo mismo en total, pero la primera palabra aparece en medio segundo. Úsalo en chats; para procesar archivos no aporta.
+
+#### Instrucciones del sistema
+Lo que vale para **todas** las llamadas va aparte:
+```python
+config = {"system_instruction": "Eres un asistente que extrae datos clínicos. No das consejos médicos.",
+          "temperature": 0, "max_output_tokens": 500}
+```
+
+#### Procesar 500 textos bien
+```python
+import json, pathlib
+salida = pathlib.Path("resultados.jsonl")
+hechos = {json.loads(l)["id"] for l in salida.open(encoding="utf-8")} if salida.exists() else set()
+with salida.open("a", encoding="utf-8") as f:
+    for id_, nota in notas.items():
+        if id_ in hechos: continue                      # retoma donde quedó
+        r = con_reintentos(lambda: extraer(nota))
+        f.write(json.dumps({"id": id_, **r}, ensure_ascii=False) + "\n")
+```
+Guarda **después de cada uno**. Si se corta en el 480, no pagas de nuevo los primeros 479. Muchos proveedores ofrecen además un modo por lotes a mitad de precio, si puedes esperar horas.
+
+#### Leer la clave desde `.env`
+`pip install python-dotenv`, y al inicio: `from dotenv import load_dotenv; load_dotenv()`. Si la clave falta, que el programa lo diga claro y termine.
+
+### Errores comunes
+- **La clave escrita en el notebook** que subes a GitHub. Los robots la encuentran en minutos.
+- **Reintentar un 400.** Nunca va a funcionar.
+- **Llamadas sin límite de tiempo.** El programa se queda colgado.
+- **Suponer que el modelo de hoy existirá en un año.** Pon el nombre en una sola variable.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Por qué se suma un tiempo aleatorio a la espera?
@@ -8310,6 +15393,14 @@ print(con_reintentos(llamada))
 **Ejercicio.** Extraes datos de 500 notas. ¿Cómo sabes si lo hace bien?
 
 **Solución.** Revisas a mano unas 50, comparas campo por campo y calculas el porcentaje de acierto. Sin medir, no sabes.
+
+**Ejercicio.** Escribe `costo(n, ent, sal, p_ent, p_sal)`: costo total en USD de `n` llamadas con esos tokens promedio y precios por millón, redondeado a 4 decimales.
+
+**Solución.** 
+```python
+def costo(n, ent, sal, p_ent, p_sal):
+    return round(n * (ent * p_ent + sal * p_sal) / 1_000_000, 4)
+```
 
 ### Pasos de hoy
 - [ ] Saca tu clave gratuita en Google AI Studio y guárdala en `.env`.
@@ -8375,6 +15466,53 @@ for p in ["¿Cuál es la meta de Kt/V?", "¿Qué acceso tiene menor riesgo de in
 ```
 La tercera pregunta falla: "caída de presión" no comparte palabras con "hipotensión". Los **embeddings** resuelven justo eso, porque comparan significado.
 
+### Más a fondo
+#### El coseno, a mano
+`coseno = suma(a×b) / (|a| × |b|)`. Con a = [1, 2] y b = [2, 4]: (2 + 8) / (2.236 × 4.472) = 10 / 10 = **1**. Apuntan igual, aunque uno sea el doble. Con [1, 0] y [0, 1] da **0**.
+
+#### Partir documentos
+| Estrategia | Cómo | Para |
+|---|---|---|
+| Tamaño fijo | cada 300 palabras, con 50 repetidas | empezar |
+| Por estructura | por título, artículo o sección | guías, protocolos, leyes |
+| Por significado | corta donde cambia el tema | textos largos sin títulos |
+
+Guarda con cada fragmento su **origen**: archivo, página, sección. Sin eso no puedes citar.
+
+Un truco que ayuda mucho: pega al inicio de cada fragmento el título del documento y de la sección. *"Protocolo de hipotensión. Manejo inicial. Se debe…"*. Así un fragmento suelto no pierde su contexto.
+
+#### Dónde se guardan los vectores
+| Opción | Cuándo |
+|---|---|
+| NumPy en memoria | hasta unos 100.000 fragmentos: de verdad basta |
+| FAISS | millones, muy rápido, en un solo equipo |
+| Chroma | proyectos pequeños, guarda en disco, muy fácil |
+| pgvector (PostgreSQL) | ya tienes PostgreSQL y quieres filtrar con SQL |
+| Pinecone, Qdrant, Weaviate | servicio dedicado |
+
+```python
+import chromadb
+col = chromadb.PersistentClient("indice").get_or_create_collection("protocolos")
+col.add(ids=["p1", "p2"], documents=["La meta mínima de Kt/V es 1.2", "La fístula se prefiere al catéter"],
+        metadatas=[{"pagina": 3}, {"pagina": 9}])
+print(col.query(query_texts=["dosis de diálisis"], n_results=1)["documents"])
+```
+
+#### Mejorar la búsqueda, en orden
+1. **Híbrida**: significado más palabras exactas. Los embeddings fallan con códigos y siglas; las palabras los encuentran. 2. **Reordenar** (*reranking*): trae 20 y un segundo modelo elige los 4 mejores. 3. Reescribir la pregunta antes de buscar.
+
+#### Medir la búsqueda sola
+Prepara 20 preguntas con el fragmento correcto. **Recall@k**: en qué porcentaje el correcto está entre los k primeros. Si es 60%, tu asistente no puede pasar de 60%.
+
+#### RAG o reentrenar
+**RAG** para darle **conocimiento** (documentos que cambian, con citas). **Ajuste fino** (*fine-tuning*) para cambiar **comportamiento** (un estilo, un formato, una clasificación muy propia). Empieza por el pedido, luego RAG, y casi nunca llegarás al tercero.
+
+### Errores comunes
+- **Usar un modelo de embeddings para indexar y otro para buscar.** Los números no son comparables.
+- **Modelos solo en inglés** con textos en español.
+- **PDF escaneado.** No tiene texto: necesita OCR primero.
+- **Cambiar el modelo grande cuando falla la búsqueda.**
+
 ### Ejercicios
 
 **Ejercicio.** ¿Fragmentos muy grandes o muy pequeños? ¿Qué problema da cada extremo?
@@ -8384,6 +15522,26 @@ La tercera pregunta falla: "caída de presión" no comparte palabras con "hipote
 **Ejercicio.** El sistema responde mal. ¿Qué revisas primero?
 
 **Solución.** Si los fragmentos recuperados contenían la respuesta. Si no, el problema es la búsqueda y cambiar de modelo no ayuda.
+
+**Ejercicio.** Escribe `fragmentar(texto, tam, solape)`: parte por palabras en trozos de `tam`, repitiendo `solape` palabras entre trozos seguidos. El último puede ser más corto, pero no debe quedar un trozo que ya esté completo dentro del anterior.
+
+**Solución.** 
+```python
+def fragmentar(texto, tam=300, solape=50):
+    p, trozos, i = texto.split(), [], 0
+    while True:
+        trozos.append(" ".join(p[i:i + tam]))
+        if i + tam >= len(p): return trozos
+        i += tam - solape
+```
+
+**Ejercicio.** Escribe `recall_k(resultados, correctos, k)`: `resultados` es una lista de listas de ids en orden, y `correctos` el id bueno de cada pregunta. Devuelve la proporción (0 a 1).
+
+**Solución.** 
+```python
+def recall_k(resultados, correctos, k):
+    return sum(c in r[:k] for r, c in zip(resultados, correctos)) / len(correctos)
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y agrega 3 fragmentos y 3 preguntas tuyas.
@@ -8450,6 +15608,47 @@ print(cliente.models.generate_content(model=MODELO, contents=pedido).text)
 ```
 Para una sola llamada, la segunda es más clara.
 
+### Más a fondo
+#### RAG completo con LangChain
+`pip install langchain-google-genai langchain-text-splitters langchain-community pypdf`:
+```python
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+
+paginas = PyPDFLoader("protocolo.pdf").load()                                      # 1. cargar
+trozos = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=200).split_documents(paginas)   # 2. partir
+base = InMemoryVectorStore.from_documents(trozos, GoogleGenerativeAIEmbeddings(model="gemini-embedding-001"))  # 3. indexar
+buscador = base.as_retriever(search_kwargs={"k": 4})                               # 4. recuperar
+
+unir = lambda docs: "\n\n".join(f"[pág. {d.metadata['page'] + 1}] {d.page_content}" for d in docs)
+plantilla = ChatPromptTemplate.from_template(
+    "Responde solo con el contexto y cita la página. Si no está, di 'No aparece'.\n\n{contexto}\n\nPregunta: {pregunta}")
+cadena = ({"contexto": buscador | unir, "pregunta": RunnablePassthrough()}
+          | plantilla | ChatGoogleGenerativeAI(model="gemini-flash-latest", temperature=0) | StrOutputParser())
+print(cadena.invoke("¿Qué se hace ante una hipotensión?"))
+```
+Lee la cadena como una receta: la pregunta entra, el buscador llena `contexto`, la plantilla arma el pedido, el modelo responde. Los nombres de los modelos cambian; confírmalos en AI Studio.
+
+#### El partidor recursivo
+Intenta cortar primero por párrafos, luego por líneas, luego por frases y por último por palabras. Así rara vez parte una frase. `chunk_size` cuenta **caracteres**, no palabras: 1.200 son unas 200 palabras.
+
+#### Memoria de conversación
+El modelo **no recuerda nada** entre llamadas. "Memoria" es volver a enviarle los mensajes anteriores. Opciones: enviar los últimos 10, o resumir los viejos. Con RAG hay un detalle: *"¿y en niños?"* no sirve para buscar. Primero se reescribe como pregunta completa usando la conversación.
+
+#### Los parientes
+**LangGraph** (del mismo equipo) es para agentes con pasos y decisiones. **LlamaIndex** se especializa en RAG. Los proveedores tienen además sus propios kits de agentes. Las piezas son las mismas que ya conoces.
+
+### Errores comunes
+- **Seguir un tutorial de 2023** con `LLMChain` o `from langchain.chat_models`. Ya no existen así.
+- **No fijar versiones** en `requirements.txt`. Cambia seguido y se rompe.
+- **No mirar qué se envía al modelo.** Imprime el pedido final: la mitad de los problemas se ven ahí.
+- **Agregar un agente** cuando bastaba una función.
+
 ### Ejercicios
 
 **Ejercicio.** Un equipo quiere un clasificador de correos: una llamada con salida en JSON. ¿Recomiendas LangChain?
@@ -8459,6 +15658,19 @@ Para una sola llamada, la segunda es más clara.
 **Ejercicio.** ¿Y para un buscador sobre 40 tipos de documentos que quizás cambie de proveedor?
 
 **Solución.** Ahí sí puede ayudar: aprovechas sus conectores y cambias de modelo sin reescribir todo.
+
+**Ejercicio.** Construye una mini cadena para entender el `|`. Escribe la clase `Paso` que guarde una función, se pueda unir con `|` a otro `Paso` y se ejecute con `.invoke(x)`.
+
+**Solución.** 
+```python
+class Paso:
+    def __init__(self, f):
+        self.f = f
+    def invoke(self, x):
+        return self.f(x)
+    def __or__(self, otro):                              # esto es lo que hace el signo |
+        return Paso(lambda x: otro.invoke(self.invoke(x)))
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta las dos versiones y comprueba que hacen lo mismo.
@@ -8519,6 +15731,70 @@ if pregunta := st.chat_input("Ej.: ¿qué prueba usaste?"):
 ```
 Mostrar los fragmentos usados genera confianza y te ayuda a encontrar fallas.
 
+### Más a fondo
+#### El motor, en un archivo que puedes defender
+```python
+# motor.py: sin librerías mágicas, unas 25 líneas
+import numpy as np, os
+from sentence_transformers import SentenceTransformer
+from google import genai
+
+emb = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+cliente = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+TROZOS = [t.strip() for t in open("informe.md", encoding="utf-8").read().split("\n## ") if t.strip()]
+V = emb.encode(TROZOS, normalize_embeddings=True)
+
+def buscar(pregunta, k=3, minimo=0.35):
+    s = V @ emb.encode(pregunta, normalize_embeddings=True)
+    return [TROZOS[i] for i in s.argsort()[::-1][:k] if s[i] >= minimo]
+
+def responder(pregunta, trozos):
+    if not trozos: return "No aparece en el informe."            # ni siquiera llama al modelo
+    ctx = "\n\n".join(f"[{i+1}] {t}" for i, t in enumerate(trozos))
+    pedido = ("Responde solo con los fragmentos. Cita así: [1]. Si la respuesta no está, escribe exactamente: "
+              f"No aparece en el informe.\n\n{ctx}\n\nPregunta: {pregunta}")
+    return cliente.models.generate_content(model="gemini-flash-latest", contents=pedido,
+                                           config={"temperature": 0}).text
+```
+Dos defensas contra inventar: el **mínimo de similitud** (si nada se parece, no pregunta al modelo) y la frase exacta de rechazo, que puedes comprobar con código. Con vectores normalizados, el producto `V @ x` ya es el coseno. El 0.35 es un punto de partida: ajústalo con tus 10 preguntas.
+
+#### Evaluar sin engañarte
+| Mide | Cómo |
+|---|---|
+| Recuperación | ¿el fragmento correcto estaba entre los 3? |
+| Fidelidad | ¿todo lo que dice está en los fragmentos? |
+| Exactitud | ¿coincide con la respuesta esperada? |
+| Rechazo | ¿dijo "No aparece" en las 3 sin respuesta? |
+
+Escribe las respuestas esperadas **antes** de probar. Puedes usar otro modelo como juez cuando tengas cientos de casos, pero revisa a mano una muestra: el juez también se equivoca.
+
+#### Qué cambiar según la falla
+Falla la recuperación: fragmentos o búsqueda híbrida. Inventa: refuerza la instrucción, pide la cita textual, sube el mínimo. Rechaza de más: baja el mínimo. Un cambio a la vez, y vuelve a correr las 10.
+
+### Errores comunes
+- **Ajustar mirando siempre las mismas 10 preguntas.** Guarda 5 nuevas para el final.
+- **Preguntas copiadas del texto.** Escríbelas como las haría un visitante.
+- **Recargar el modelo de embeddings en cada pregunta** en Streamlit. Usa `@st.cache_resource`.
+- **Permitir que responda sobre salud.** Ponlo en los límites y pruébalo.
+
+### Ejercicios
+
+**Ejercicio.** Escribe `evaluar(casos)`: cada caso tiene `esperado` (texto, o `None` si no debía responder) y `respuesta`. Es correcta si contiene lo esperado (sin importar mayúsculas), o si `esperado` es `None` y dice "no aparece". Devuelve `{"aciertos": n, "inventadas": m}`; inventada es responder otra cosa cuando debía decir que no aparece.
+
+**Solución.** 
+```python
+def evaluar(casos):
+    ac = inv = 0
+    for c in casos:
+        r = c["respuesta"].lower()
+        if c["esperado"] is None:
+            if "no aparece" in r: ac += 1
+            else: inv += 1
+        elif c["esperado"].lower() in r:
+            ac += 1
+    return {"aciertos": ac, "inventadas": inv}
+```
+
 ### Pasos de hoy
 - [ ] Escribe los límites y las 10 preguntas **antes** de programar.
 - [ ] Arma el flujo: partir, buscar, responder citando.
@@ -8568,6 +15844,39 @@ Con datos reales de pacientes harían falta autorización, anonimización, un co
 
 (Los números son de ejemplo: pon los tuyos.)
 
+### Más a fondo
+#### Costo de operación, con tus números
+| | Valor |
+|---|---|
+| Tokens de entrada por pregunta | unos 900 (3 fragmentos + pedido) |
+| Tokens de salida | unos 120 |
+| Precio (fecha y enlace) | |
+| Costo por 1.000 preguntas | |
+
+Llénala con `usage_metadata` y los precios del día. Pocos proyectos de estudiante traen esta tabla, y es la primera pregunta de un gerente.
+
+#### Ficha del modelo
+Modelo y versión, fecha de la prueba, temperatura, modelo de embeddings, tamaño de los fragmentos y versión del documento. Con un alias como `gemini-flash-latest` el modelo puede cambiar sin avisarte: si reportas números, usa un nombre con versión fija.
+
+#### Ley y datos de salud en Colombia
+- La **Ley 1581 de 2012** protege los datos personales; los de salud son **sensibles** y requieren autorización explícita.
+- Enviar datos a un proveedor en otro país es una **transferencia internacional**: tiene reglas propias.
+- La **historia clínica** es reservada (Resolución 1995 de 1999).
+- Quitar el nombre no basta: ciudad pequeña, edad y diagnóstico raro identifican a una persona.
+
+Esto es orientación general. En un caso real, lo define el área jurídica.
+
+#### Sesgos
+Un modelo puede responder distinto según cómo se escriba la pregunta o a quién describe. Prueba la misma pregunta con otro sexo, edad o ciudad y anota si cambia la respuesta.
+
+#### Video de 40 segundos
+Una pregunta que responde bien, con cita; una que **rechaza** bien; una que falla, y qué harías. Ponlo al inicio del README.
+
+### Errores comunes
+- **"Asistente médico con IA".** Prometes algo peligroso. Di "buscador sobre un documento".
+- **Enlace de demo con tu clave expuesta** o sin límite de uso. Alguien la gastará.
+- **Esconder las fallas.** El entrevistador las encuentra en un minuto.
+
 ### Pasos de hoy
 - [ ] Escribe el README con los 7 puntos.
 - [ ] Revisa que la clave no esté en el historial: `git log -p | grep -i "api_key"`.
@@ -8585,6 +15894,82 @@ Con datos reales de pacientes harían falta autorización, anonimización, un co
 
 - **¿Qué harías falta para usar datos reales de pacientes con un LLM?**
   Autorización, anonimización, contrato sobre el uso de datos y revisión humana.
+
+
+## Examen de la semana 19
+
+1. ¿Qué es una alucinación de un modelo?
+   - a) Un error de conexión
+   - b) Un dato falso dicho con seguridad
+   - c) Una respuesta en otro idioma
+   - d) Una respuesta lenta
+
+2. ¿Qué es *few-shot*?
+   - a) Hacer pocas llamadas
+   - b) Pedir respuestas cortas
+   - c) Entrenar con pocos datos
+   - d) Incluir varios ejemplos en el pedido
+
+3. Recibes un error 429. ¿Qué haces?
+   - a) Corregir el pedido
+   - b) Esperar y reintentar aumentando la espera
+   - c) Cambiar la clave
+   - d) Reintentar de inmediato
+
+4. Procesas 500 notas y el programa se cae en la 480. ¿Cómo evitas pagar todo de nuevo?
+   - a) Subiendo la temperatura
+   - b) Con un modelo más grande
+   - c) Usando streaming
+   - d) Guardando cada resultado y saltando los que ya están
+
+5. Tu RAG falla con siglas y códigos exactos. ¿Qué mejora la búsqueda?
+   - a) Un modelo generador más grande
+   - b) Búsqueda híbrida: significado más palabras
+   - c) Más temperatura
+   - d) Fragmentos más grandes
+
+6. Recall@5 es 60%. ¿Qué implica?
+   - a) Hay 5 fragmentos correctos
+   - b) En 4 de cada 10 preguntas el fragmento correcto no llega al modelo
+   - c) El modelo acierta 60%
+   - d) El modelo inventa 40%
+
+7. ¿Cuándo conviene ajuste fino en lugar de RAG?
+   - a) Cuando los documentos cambian cada semana
+   - b) Siempre
+   - c) Cuando necesitas citas
+   - d) Para cambiar el comportamiento o el estilo, no para agregar documentos
+
+8. Para una sola llamada con salida en JSON, ¿qué usas?
+   - a) Ajuste fino
+   - b) El SDK del proveedor con un esquema
+   - c) LangChain con un agente
+   - d) Una base vectorial
+
+9. ¿Qué preguntas no pueden faltar al evaluar un asistente?
+   - a) Las que no tienen respuesta en el documento
+   - b) Las del tutorial
+   - c) Las que ya respondió bien
+   - d) Solo las fáciles
+
+10. Quitas el nombre de una historia clínica y la envías a una IA pública. ¿Está bien?
+   - a) Sí, ya es anónima
+   - b) Sí, si borras la conversación
+   - c) No: otros datos pueden identificar a la persona y falta autorización
+   - d) Sí, si es para estudiar
+
+**Respuestas**
+
+- 1b: El modelo predice texto probable, no texto verdadero.
+- 2d: Conviene incluir un caso difícil y uno donde la respuesta sea "no aplica".
+- 3b: Es exceso de peticiones. Un 400 o 401 no se reintenta.
+- 4d: Escribe una línea por resultado y revisa al arrancar.
+- 5b: Los embeddings son débiles con códigos.
+- 6b: Por eso se arregla primero la búsqueda.
+- 7d: El conocimiento que cambia va en RAG.
+- 8b: Menos piezas, menos cosas que se rompen.
+- 9a: Muestran si inventa.
+- 10c: Los datos de salud son sensibles según la Ley 1581.
 
 
 # Semana 20: Proyecto integrador y cierre del mes
@@ -8618,6 +16003,41 @@ Ficha del proyecto (una página, antes de programar):
 | **Éxito** | Detecta 80% con menos de 3 falsas alarmas por caso |
 | **Fuera del alcance** | App móvil, conexión con historia clínica |
 | **Plan B** | Si la API no sale, un informe en notebook |
+
+### Más a fondo
+#### Elegir entre las tres ideas, con puntos
+Califica de 1 a 5 y suma. Gana la de más puntos, no la que más te emocione hoy.
+
+| Criterio | Clasificador | Alerta Kt/V | Asistente |
+|---|---|---|---|
+| Puedo terminarla en 5 sesiones | | | |
+| Sirve para el cargo que busco | | | |
+| Tengo o puedo simular los datos | | | |
+| Puedo contarla mejor que otros | | | |
+
+#### Criterios de éxito que se pueden comprobar
+Malo: *"que funcione bien"*. Bueno:
+- Detecta al menos 80% de las sesiones bajas en datos que no vio.
+- Una persona lo ejecuta en menos de 5 minutos siguiendo el README.
+- Responde en menos de 1 segundo.
+
+Escríbelos **antes**. Si los escribes después, siempre los cumples.
+
+#### Riesgos y su plan B
+| Riesgo | Señal temprana | Plan B |
+|---|---|---|
+| Los datos no alcanzan | el modelo no le gana al promedio | reportar eso y mostrar el método |
+| Docker no corre en mi equipo | más de 1 hora sin avanzar | entregar con entorno virtual |
+| Se me acaba el tiempo | miércoles sin esqueleto | quitar la API, dejar el informe |
+
+#### Arquitectura en papel
+Cajas (qué hace cada parte), flechas (qué dato pasa y en qué formato) y una nube para lo que no controlas. Si una flecha no tiene formato definido, ahí tendrás el error del miércoles.
+
+### Errores comunes
+- **Empezar por la herramienta**: "quiero usar Kubernetes". Nadie tiene ese problema.
+- **Datos reales de tu trabajo.** No. Ni siquiera anonimizados por ti.
+- **Un alcance de 20 funciones.**
+- **No decir quién lo usaría.**
 
 ### Pasos de hoy
 - [ ] Elige una idea y llena la ficha.
@@ -8672,6 +16092,60 @@ print(f"\nKt/V medio {df.ktv.mean():.2f}   sesiones bajas {df.bajo.mean():.1%}")
 print(df.groupby("cateter").bajo.mean().round(3).to_dict())
 ```
 Declara siempre que son datos simulados y con qué fórmula.
+
+### Más a fondo
+#### El esqueleto, archivo por archivo
+```texto
+alerta-ktv/
+  README.md            la ficha de ayer
+  requirements.txt
+  datos/generar.py     crea datos simulados
+  src/preparar.py      lee, valida y crea variables
+  src/entrenar.py      entrena y guarda modelo.joblib
+  src/api.py           responde preguntas
+  pruebas/
+  .gitignore           .venv, datos/*.csv, modelo.joblib
+```
+Primera versión de `entrenar.py`: que prediga siempre el promedio. Primera versión de la API: que devuelva 0.5. Feo y conectado.
+
+#### Probar cada pieza sola
+Cada archivo debe poder ejecutarse por separado:
+```python
+if __name__ == "__main__":
+    df = preparar("datos/sesiones.csv")
+    print(df.head(), df.shape)
+```
+Así revisas `preparar` sin entrenar nada.
+
+#### Mensajes de commit que sirven
+| Malo | Bueno |
+|---|---|
+| cambios | agrega validación de peso seco |
+| arreglo | corrige división entre cero sin sesiones |
+| final final | documenta cómo generar los datos |
+
+Verbo en presente, una idea, menos de 60 letras.
+
+#### Rama por tarea
+`git switch -c api`, trabajas, pruebas, y la unes. Aunque trabajes solo: mantiene `main` siempre funcionando y te acostumbra a la forma de trabajo de un equipo.
+
+### Errores comunes
+- **Pulir la primera pieza todo el día.** Conecta primero.
+- **Un solo commit enorme al final.**
+- **Subir el modelo y los datos.** Sube el código que los genera.
+- **No escribir el siguiente paso.** Mañana pierdes 20 minutos.
+
+### Ejercicios
+
+**Ejercicio.** Escribe `variables(d)`: recibe un diccionario con `peso_pre`, `peso_post`, `minutos` y devuelve `kg` (1 decimal), `uf_hora` (ultrafiltración en mL por kg de peso final y hora, 1 decimal) y `riesgo_uf` (`True` si `uf_hora` pasa de 13).
+
+**Solución.** 
+```python
+def variables(d):
+    kg = d["peso_pre"] - d["peso_post"]
+    uf = kg * 1000 / d["peso_post"] / (d["minutos"] / 60)
+    return {"kg": round(kg, 1), "uf_hora": round(uf, 1), "riesgo_uf": uf > 13}
+```
 
 ### Pasos de hoy
 - [ ] Haz funcionar el esqueleto de punta a punta.
@@ -8732,6 +16206,53 @@ try: validar(pd.DataFrame({"peso": [70]}))
 except ValueError as e: log.error(e)
 ```
 
+### Más a fondo
+#### Encontrar un error de integración
+El método del **corte a la mitad**: imprime el dato en el punto medio del camino. Si ahí está bien, el error está después; si está mal, antes. Repite. En 4 cortes encuentras un error entre 16 pasos.
+
+Los sospechosos habituales al unir piezas: nombre de columna distinto, tipo distinto (`"240"` y `240`), orden de columnas, unidad distinta (minutos y horas) y ruta de archivo.
+
+#### Leer un error completo
+```texto
+Traceback (most recent call last):
+  File "src/api.py", line 31, in predecir       <- tu código: empieza aquí
+    prob = modelo.predict_proba(fila)[0, 1]
+  File ".../sklearn/utils/validation.py", ...    <- la librería: ignóralo
+ValueError: X has 4 features, but expects 5      <- qué pasó
+```
+De abajo hacia arriba: **qué** pasó, y después la **última línea que sea tuya**.
+
+#### Casos borde que siempre pruebas
+Archivo vacío, una sola fila, todo nulo, texto donde va número, valores extremos, tildes y ñ, y el mismo archivo dos veces.
+
+#### Refactorizar sin miedo
+Con pruebas que pasan: cambias, corres las pruebas, guardas. Tres mejoras que siempre valen la pena:
+1. Una función de más de 30 líneas se parte en dos.
+2. Un número suelto (`1.2`) recibe nombre: `META_KTV = 1.2`.
+3. Código repetido tres veces se vuelve función.
+
+#### Niveles de logging
+`DEBUG` detalle para ti; `INFO` avance normal; `WARNING` raro pero sigue; `ERROR` falló una parte; `CRITICAL` no se puede seguir. En un archivo: `logging.basicConfig(filename="proyecto.log", ...)`.
+
+### Errores comunes
+- **`except: pass`.** Esconde todos los errores, también los tuyos. Atrapa el que esperas: `except FileNotFoundError`.
+- **Cambiar tres cosas a la vez** cuando algo falla.
+- **Refactorizar y agregar funciones en el mismo commit.**
+- **Registrar datos de pacientes** en el log.
+
+### Ejercicios
+
+**Ejercicio.** Escribe `leer_numero(texto)`: convierte texto a número aceptando coma decimal y espacios (`" 1,35 "` da 1.35). Si no se puede o está vacío, devuelve `None`. No uses un `except` sin tipo.
+
+**Solución.** 
+```python
+def leer_numero(texto):
+    try:
+        return float(str(texto).strip().replace(",", "."))
+    except ValueError:                     # solo el error que esperamos
+        return None
+```
+
 ### Pasos de hoy
 - [ ] Reemplaza el modelo trivial por el real, con validación cruzada.
 - [ ] Agrega validación de entradas y logging.
@@ -8790,6 +16311,46 @@ flowchart LR
 ```
 ````
 
+### Más a fondo
+#### Prueba de los 30 segundos
+Alguien abre tu repositorio. En 30 segundos debe poder decir qué hace, para quién y si funciona. Todo lo demás va abajo.
+
+#### Instrucciones que funcionan
+````markdown
+## Cómo probarlo
+Necesitas Docker. Nada más.
+```bash
+git clone https://github.com/usuario/alerta-ktv && cd alerta-ktv
+docker build -t alerta .
+docker run --rm -p 8000:8000 alerta
+```
+Abre http://localhost:8000/docs, elige **/predecir** y pulsa *Try it out*.
+**Resultado esperado:** `{"riesgo": 0.31}`
+````
+El **resultado esperado** es lo que casi todos olvidan. Sin él, nadie sabe si le funcionó.
+
+#### Evidencia
+Una captura del resultado, la tabla de métricas con media y desviación, y la matriz de confusión con números absolutos. Una imagen vale más si tiene título: *"Detecta 41 de 50 sesiones bajas con 60 falsas alarmas"*.
+
+#### Licencias en 4 líneas
+| Licencia | Permite |
+|---|---|
+| MIT | todo, citándote |
+| Apache 2.0 | igual, con protección de patentes |
+| GPL | todo, pero lo derivado también debe ser abierto |
+| ninguna | **nada**: por ley, nadie puede usarlo |
+
+Los datos tienen su propia licencia. Revisa la del conjunto que usaste y cítalo.
+
+#### Trabajo futuro sin humo
+Dos o tres puntos concretos: *"Validar con datos de otra unidad"*, *"Agregar el acceso vascular como variable"*. No escribas "usar deep learning" sin una razón.
+
+### Errores comunes
+- **README de una línea** o de 10 páginas.
+- **Capturas con datos personales** o con tu escritorio de fondo.
+- **Instrucciones que solo funcionan en tu equipo**: rutas como `C:\Users\...`.
+- **Copiar texto genérico.** Se nota, y le quita valor a lo que sí hiciste.
+
 ### Pasos de hoy
 - [ ] Escribe el README con las 7 secciones.
 - [ ] Agrega diagrama y captura.
@@ -8837,6 +16398,36 @@ La primera línea es el **problema**. Cuenta algo que salió mal: genera más co
 >
 > Código y decisiones en el primer comentario. Quienes trabajan en unidades renales: ¿qué aviso les serviría de verdad?
 
+### Más a fondo
+#### Si encuentras una clave en el historial
+1. **Anúlala** en el servicio. Eso primero: ya la pudieron copiar.
+2. Crea otra y ponla en `.env`.
+3. Limpia el historial con `git filter-repo` o, si el proyecto es pequeño, crea un repositorio nuevo.
+
+GitHub avisa de algunas claves (*secret scanning*), pero no de todas.
+
+#### Lista final de publicación
+| Revisa | Cómo |
+|---|---|
+| Funciona desde cero | clona en otra carpeta |
+| Sin claves ni datos personales | los dos comandos de la lección |
+| Enlaces | ábrelos en una ventana de incógnito |
+| Peso | `git count-objects -vH`: menos de 50 MB |
+| Descripción, topics, licencia | pestaña principal |
+| Imagen al compartir | *Settings, Social preview* |
+
+#### Tarjeta del portafolio en tres líneas
+**Problema**: las sesiones con dosis baja se detectan tarde. **Qué hice**: un modelo y una API que las señalan el mismo día. **Resultado**: detecta 82% con 2.4 falsas alarmas por caso, en datos simulados. *(Tus números.)*
+
+#### Publicar en LinkedIn sin que pase inadvertido
+La primera línea debe hacer que alguien pulse "ver más". El enlace va en el primer comentario. Responde a quienes comenten durante la primera hora. Etiqueta solo a quien de verdad participó.
+
+### Errores comunes
+- **"Feliz de compartir mi nuevo proyecto".** Así empiezan todas. Empieza por el problema.
+- **Publicar el viernes en la noche.**
+- **Fijar 6 repositorios de cursos.** Fija los que puedes explicar.
+- **No decir que los datos son simulados.**
+
 ### Pasos de hoy
 - [ ] Haz la revisión de seguridad.
 - [ ] Pon descripción, topics y fíjalo en tu perfil.
@@ -8882,6 +16473,38 @@ Reclutadores comparan CV, LinkedIn y portafolio. Mismas fechas, mismos cargos, m
 | SQL | sql-practica |
 | PyTorch | malaria-pytorch |
 
+### Más a fondo
+#### Coherencia: qué comparar
+| | CV | LinkedIn | Portafolio | GitHub |
+|---|---|---|---|---|
+| Cargo que buscas | | | | |
+| Fechas de cada trabajo | | | | |
+| Nombre de cada proyecto | | | | |
+| Habilidades principales | | | | |
+| Forma de contacto | | | | |
+
+Marca cada fila con sí o no. Un "no" en fechas es lo más grave: parece que escondes algo.
+
+#### Prueba de las tres preguntas
+Por cada habilidad del CV: ¿dónde la usaste?, ¿qué problema te dio?, ¿qué harías distinto? Si respondes las tres, queda. Si solo la primera, ponla como "básico" o quítala.
+
+#### Tres CV, un mismo tú
+| Versión | Primero | Primer proyecto |
+|---|---|---|
+| Bioinformática | NGS, R, Nextflow | pipeline de RNA-seq |
+| Datos en salud | SQL, Power BI, Python | tablero de hemodiálisis |
+| Análisis comercial | SQL, Power BI, experimentos | ventas o segmentación |
+
+Cambian el orden y el resumen. **Nunca** los hechos.
+
+#### Repaso con prueba
+Haz el **examen del mes 5** en *Repasar, Exámenes*. Después abre **Tu dominio**: las semanas que no estén en verde son tu lista para los ratos libres de los próximos dos meses.
+
+### Errores comunes
+- **Barras de porcentaje**: "Python 85%". No significan nada y ocupan espacio.
+- **Lista de 30 herramientas.** Resta credibilidad.
+- **"En curso" para una certificación que no has empezado.**
+
 ### Pasos de hoy
 - [ ] Llena tu tabla de habilidad y prueba.
 - [ ] Actualiza los 3 CV con los proyectos nuevos.
@@ -8900,6 +16523,75 @@ Reclutadores comparan CV, LinkedIn y portafolio. Mismas fechas, mismos cargos, m
 
 - **¿Qué diferencia hay entre tarea y logro?**
   La tarea dice qué hacías; el logro, qué cambió gracias a eso.
+
+
+## Examen de la semana 20
+
+1. ¿Cuál es un buen criterio de éxito?
+   - a) Que use Docker
+   - b) Que el código sea bonito
+   - c) Que funcione bien
+   - d) Detecta 80% de las sesiones bajas en datos que no vio
+
+2. ¿Qué es un esqueleto que camina?
+   - a) El diagrama en papel
+   - b) Una versión mínima que recorre todo el sistema de principio a fin
+   - c) Un proyecto sin datos
+   - d) La primera pieza terminada a la perfección
+
+3. ¿Cuál es el mejor mensaje de commit?
+   - a) cambios
+   - b) arreglos varios
+   - c) corrige división entre cero sin sesiones
+   - d) versión final 2
+
+4. ¿Cómo se lee un error de Python?
+   - a) Desde la primera línea hacia abajo
+   - b) La última línea dice qué pasó; luego buscas la última línea que sea tuya
+   - c) Se copia y no se lee
+   - d) Solo se mira el número de línea
+
+5. ¿Qué problema tiene `except: pass`?
+   - a) Es más lento
+   - b) Ninguno
+   - c) No funciona en Python 3
+   - d) Esconde cualquier error, incluso los que no esperabas
+
+6. ¿Qué falta casi siempre en las instrucciones de un README?
+   - a) El nombre del autor
+   - b) La lista de herramientas
+   - c) Los emojis
+   - d) El resultado esperado
+
+7. Un repositorio sin licencia, ¿qué permite?
+   - a) Depende del país
+   - b) Solo uso personal
+   - c) Legalmente, nada: nadie puede reutilizarlo
+   - d) Todo
+
+8. Subiste una clave a GitHub. ¿Qué haces primero?
+   - a) Borrarla en un commit nuevo
+   - b) Poner el repositorio en privado
+   - c) Cambiar el nombre del archivo
+   - d) Anularla en el servicio
+
+9. ¿Qué convierte una tarea en un logro en el CV?
+   - a) Usar palabras técnicas
+   - b) Agregar más herramientas
+   - c) Escribir en primera persona
+   - d) Decir qué cambió gracias a lo que hiciste
+
+**Respuestas**
+
+- 1d: Se puede comprobar y se escribe antes de empezar.
+- 2b: Así nunca llegas al final con partes que no se conectan.
+- 3c: Dice qué cambió y es una sola idea.
+- 4b: Las líneas de la librería casi nunca son el problema.
+- 5d: Atrapa solo el tipo de error que sabes manejar.
+- 6d: Sin él, quien lo prueba no sabe si le funcionó.
+- 7c: Sin licencia se aplica el derecho de autor completo.
+- 8d: Sigue en el historial y pudieron copiarla. Limpiar viene después.
+- 9d: Verbo, qué, con qué y resultado.
 
 
 # Semana 21: Agile/Jira + simulacro de prueba técnica
@@ -8937,6 +16629,41 @@ La entrega de turno es una reunión diaria: qué pasó, qué sigue, qué preocup
 - Muestra paciente, sede y valor.
 - Si falta el dato, lo dice.
 
+### Más a fondo
+#### Los 4 valores del Manifiesto Ágil
+Es un texto corto de 2001. Dice que se valora **más**:
+1. Las personas y cómo se comunican, que los procesos y herramientas.
+2. Algo que funciona, que documentación extensa.
+3. Colaborar con el cliente, que negociar contratos.
+4. Responder al cambio, que seguir un plan.
+
+"Más que" no significa "en lugar de": también se documenta y también se planea.
+
+#### Scrum completo en una tabla
+| Momento | Dura (sprint de 2 semanas) | Sale de ahí |
+|---|---|---|
+| Planificación | hasta 4 horas | objetivo del sprint y lista de tareas |
+| Diaria | 15 minutos | plan del día y bloqueos |
+| Revisión | hasta 2 horas | opiniones de los usuarios sobre lo hecho |
+| Retrospectiva | hasta 1.5 horas | una o dos mejoras para el próximo sprint |
+
+El resultado de cada sprint se llama **incremento**: algo terminado y usable. La **definición de terminado** es la lista que todo debe cumplir (probado, documentado, revisado).
+
+#### El backlog está vivo
+El Product Owner lo ordena todo el tiempo. Arriba, tareas pequeñas y claras; abajo, ideas vagas. Pulirlo se llama *refinamiento*.
+
+#### Kanban: el límite es la clave
+Con 3 personas y un límite de 4 tareas en curso, nadie empieza la quinta: ayuda a terminar una. Parece más lento y es al revés, porque saltar entre tareas cuesta tiempo. Se mide el **tiempo de ciclo**: cuánto tarda una tarea desde que se empieza hasta que se entrega.
+
+#### ¿Y en ciencia de datos?
+Explorar es incierto: no puedes prometer "AUC de 0.9 en 2 semanas". Se usan tareas con **tiempo limitado** (*spikes*): *"2 días para saber si los datos alcanzan"*. El entregable es una respuesta, no un modelo.
+
+### Errores comunes
+- **"El Scrum Master es el jefe".** No asigna tareas: ayuda a que el equipo funcione.
+- **"Ágil es sin plan".** Se planea seguido y en pequeño.
+- **Alargar el sprint para terminar.** Su duración no cambia; se recorta el alcance.
+- **Diaria como reporte al jefe.** Es del equipo, para el equipo.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Scrum o Kanban? (a) equipo que construye una app; (b) analista que recibe pedidos de 5 áreas.
@@ -8950,6 +16677,10 @@ La entrega de turno es una reunión diaria: qué pasó, qué sigue, qué preocup
 **Ejercicio.** En la reunión diaria alguien explica 15 minutos un problema técnico. ¿Qué se hace?
 
 **Solución.** Se anota y lo ven después solo los involucrados. La diaria es para coordinar, no para resolver.
+
+**Ejercicio.** Escribe los criterios de aceptación de: "Como coordinadora quiero ver qué pacientes faltaron dos veces este mes".
+
+**Solución.** Por ejemplo: (1) muestra nombre, sede y fechas de las faltas; (2) cuenta solo sesiones programadas no realizadas; (3) se actualiza a diario antes de las 7:00; (4) si no hay nadie, dice "Sin inasistencias". Cada uno se puede comprobar con sí o no.
 
 ### Pasos de hoy
 - [ ] Mira en el curso en español: roles, reuniones y listas.
@@ -9005,6 +16736,47 @@ Tu proyecto en Jira:
  └─ Error    (1)  Falla cuando falta el flujo de sangre
 ```
 
+### Más a fondo
+#### Montar tu proyecto en Jira, paso a paso
+1. Cuenta gratuita en Atlassian (hasta 10 usuarios).
+2. *Crear proyecto*, plantilla **Scrum**.
+3. Idioma: tu foto, *Configuración de la cuenta, Preferencias, Idioma*.
+4. En **Backlog**, crea la épica y las tareas.
+5. A cada una: descripción, criterios y puntos.
+6. *Crear sprint*, arrastra tareas, **Iniciar sprint**.
+7. En **Tablero**, muévelas. Al final, *Completar sprint*: lo que falte pasa al siguiente.
+
+#### Una tarea bien escrita
+> **Título:** Validar columnas del CSV de entrada
+> **Para qué:** hoy el programa falla con un error que nadie entiende
+> **Se acepta cuando:** si falta una columna, el mensaje dice cuál; hay una prueba
+> **Puntos:** 2
+
+#### Estimar en equipo
+**Planning poker**: todos muestran su número a la vez. Si uno dice 2 y otro 8, conversan: alguien sabe algo que el otro no. Esa conversación es el verdadero valor.
+
+Se usa 1, 2, 3, 5, 8, 13 porque mientras más grande es algo, menos precisión hay. Decir "11" sería fingir exactitud.
+
+#### Leer un burndown
+| Forma | Qué pasa |
+|---|---|
+| baja pareja, cerca de la guía | bien |
+| plana y al final cae | tareas muy grandes o se cierran tarde |
+| **sube** | agregaron trabajo a mitad del sprint |
+| termina arriba | se planeó de más |
+
+#### Buscar con JQL
+Es el filtro de Jira, y se parece a SQL: `project = ALERTA AND status != Done AND assignee = currentUser() ORDER BY priority DESC`. Conocerlo te hace ver con experiencia.
+
+#### Jira y tus commits
+Si escribes `ALERTA-12` en el mensaje del commit, Jira lo enlaza con la tarea. Muchos equipos lo exigen.
+
+### Errores comunes
+- **Traducir puntos a horas.** Pierden su sentido.
+- **Comparar la velocidad de dos equipos.** Cada uno mide a su manera.
+- **30 estados en el flujo.** Con 4 basta.
+- **Tareas sin dueño.**
+
 ### Ejercicios
 
 **Ejercicio.** El equipo cerró 21, 18 y 24 puntos. ¿Cuánto planeas para el próximo sprint?
@@ -9014,6 +16786,20 @@ Tu proyecto en Jira:
 **Ejercicio.** Una historia vale 21 puntos. ¿Qué haces?
 
 **Solución.** Partirla en varias más pequeñas que entreguen algo útil cada una.
+
+**Ejercicio.** Escribe `planear(velocidades, tareas)`: `velocidades` son los puntos de los últimos sprints; `tareas`, una lista de `(nombre, puntos)` por prioridad. Toma tareas en orden mientras quepan en el promedio (hacia abajo). Si una no cabe, se salta y se prueba la siguiente. Devuelve los nombres.
+
+**Solución.** 
+```python
+def planear(velocidades, tareas):
+    queda = sum(velocidades) // len(velocidades)
+    elegidas = []
+    for nombre, puntos in tareas:
+        if puntos <= queda:
+            elegidas.append(nombre)
+            queda -= puntos
+    return elegidas
+```
 
 ### Pasos de hoy
 - [ ] Crea una cuenta gratuita de Jira y ponla en español.
@@ -9059,6 +16845,36 @@ Fórmula: **lo que no tengo + lo que sí hice + cómo lo aplicaría**. Nunca inv
 ### Ejemplo
 > "No he trabajado en un equipo de datos con Scrum formal. Mis proyectos los llevo en Jira con sprints de dos semanas, y en el servicio de diálisis coordino un equipo por turnos: priorizar, repartir y ajustar en el día es mi rutina. Me adaptaría rápido a la forma de trabajo de ustedes."
 
+### Más a fondo
+#### Vocabulario que aparece en las ofertas
+| Dice | Es |
+|---|---|
+| *stakeholders* | personas interesadas: jefes, usuarios, áreas |
+| *entregables* | lo que se entrega y revisa |
+| *MVP* | versión mínima que ya sirve |
+| *roadmap* | plan de los próximos meses |
+| *bloqueo* | algo que impide avanzar y no depende de ti |
+| *product owner* | quien decide prioridades |
+| *CI/CD* | probar y publicar de forma automática |
+| *OKR* | objetivos con resultados medibles |
+
+#### Las 5 preguntas sobre metodologías
+1. **¿Has trabajado con Scrum?** Lo que no tengo, lo que sí hice, cómo lo aplicaría.
+2. **¿Qué haces si no terminas a tiempo?** Avisar apenas lo sé, con opciones: reducir alcance, pedir ayuda o mover la fecha.
+3. **¿Cómo priorizas?** Impacto contra esfuerzo; y pregunto a quien decide si hay empate.
+4. **Te cambian la prioridad a mitad de semana.** Confirmo qué deja de hacerse, lo dejo escrito y sigo.
+5. **¿Cómo muestras avances?** Algo pequeño que se pueda ver, cada pocos días.
+
+La segunda es la más importante. La mala respuesta es *"trabajo de noche hasta terminar"*.
+
+#### En el CV
+No: *"Experto en metodologías ágiles"*. Sí, dentro de un proyecto: *"Planeado en sprints de 2 semanas con Jira"*. Una línea alcanza.
+
+### Errores comunes
+- **Memorizar definiciones.** Preguntan situaciones.
+- **Decir que tomaste un curso de 2 horas como si fuera experiencia.**
+- **Menospreciar tu experiencia clínica.** Coordinar un turno es gestión real.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Qué está mal en: "Sí, manejo Scrum perfectamente"?
@@ -9068,6 +16884,10 @@ Fórmula: **lo que no tengo + lo que sí hice + cómo lo aplicaría**. Nunca inv
 **Ejercicio.** Una oferta pide 7 requisitos y cumples 4. ¿Aplicas?
 
 **Solución.** Si entre los 4 están los indispensables, sí. Muchas ofertas describen a la persona ideal, no a la que contratan.
+
+**Ejercicio.** "Vas a la mitad y descubres que no terminarás el viernes". Responde en 3 frases.
+
+**Solución.** "Lo aviso el mismo día, no el viernes. Llevo opciones: entregar la parte principal el viernes y el resto el miércoles, o mover todo dos días. Que decida quien conoce la urgencia, y dejo por escrito lo acordado."
 
 ### Pasos de hoy
 - [ ] Toma 3 ofertas reales y clasifica cada requisito: indispensable o deseable.
@@ -9121,6 +16941,61 @@ La complejidad del modelo casi nunca está en la lista.
 
 Pistas de por dónde mirar: sede, modelo de máquina, duración, ganancia de peso, mes. Y **verifica primero si es cierto** que suben.
 
+### Más a fondo
+#### Los primeros 25 minutos, con consultas listas
+```sql
+SELECT (SELECT COUNT(*) FROM sesiones) AS sesiones,
+       (SELECT COUNT(DISTINCT paciente_id) FROM sesiones) AS pacientes,
+       (SELECT MIN(fecha) || ' a ' || MAX(fecha) FROM sesiones) AS periodo,
+       (SELECT COUNT(*) - COUNT(ktv) FROM sesiones) AS sin_ktv,
+       (SELECT COUNT(*) FROM (SELECT 1 FROM sesiones GROUP BY paciente_id, fecha HAVING COUNT(*) > 1)) AS repetidas;
+```
+Una fila que responde: cuánto hay, de cuándo, qué falta y si hay duplicados. Guárdala: sirve en cualquier prueba, cambiando nombres.
+
+#### ¿De verdad suben?
+Siempre **conteo y porcentaje** juntos. Un mes con más sesiones tendrá más complicaciones sin que nada haya empeorado. Y con 40 sesiones por mes, pasar de 12% a 17% son **dos casos**.
+
+#### Lista de supuestos (ejemplo)
+- Complicación vacía significa que no hubo, no que falte el dato.
+- Una sesión con complicación cuenta una vez.
+- El periodo son los meses completos.
+
+Escribirlos toma 2 minutos y protege todo tu trabajo. Si uno es falso, el evaluador lo sabe y ajusta, en vez de pensar que te equivocaste.
+
+#### Orden de entrega
+1. **Sí o sí**: respuesta a la pregunta, con un número correcto. 2. **Importante**: una comparación que explique la causa. 3. **Si sobra tiempo**: modelo, gráfico interactivo, extras.
+
+#### Cuando faltan 10 minutos
+Deja de analizar. Revisa que los números del texto sean los de las consultas, que los gráficos tengan título, y que el archivo **abra** en otro equipo.
+
+### Errores comunes
+- **40 minutos limpiando** algo que no afecta la respuesta.
+- **Responder otra pregunta**, más interesante que la que hicieron.
+- **Creer lo que dice el enunciado** sin comprobarlo.
+- **Enviar un notebook que no corre de arriba a abajo.** Reinicia y ejecuta todo antes de enviar.
+
+### Ejercicios
+
+**Ejercicio.** (8 min) Por mes: `mes`, `sesiones`, `complicadas` y `pct` (1 decimal), en orden de mes. Luego decide si suben.
+
+**Solución.** 
+```sql
+SELECT strftime('%Y-%m', fecha) AS mes, COUNT(*) AS sesiones,
+       COUNT(complicacion) AS complicadas,
+       ROUND(100.0 * COUNT(complicacion) / COUNT(*), 1) AS pct
+FROM sesiones GROUP BY mes ORDER BY mes;
+```
+
+**Ejercicio.** (12 min) Compara por `sede` y `modelo` de máquina: `sesiones` y `pct` con complicación (1 decimal), de mayor a menor `pct`.
+
+**Solución.** 
+```sql
+SELECT m.sede, m.modelo, COUNT(*) AS sesiones,
+       ROUND(100.0 * COUNT(s.complicacion) / COUNT(*), 1) AS pct
+FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id
+GROUP BY m.sede, m.modelo ORDER BY pct DESC;
+```
+
 ### Pasos de hoy
 - [ ] Cronómetro en 90 minutos, sin interrupciones ni ayuda.
 - [ ] Escribe cada supuesto que hagas.
@@ -9171,6 +17046,57 @@ Vaga: *"Mejorar los procesos"*. Útil: *"Revisar las máquinas HD-100 de la sede
 >
 > **Limitación.** Con estos datos no puedo separar el efecto de la máquina del de los pacientes que la usan.
 
+### Más a fondo
+#### Del hallazgo a la decisión
+| Nivel | Frase |
+|---|---|
+| Dato | las HD-100 tienen 21.4% |
+| Comparación | contra 11.3% en las demás |
+| Significado | cerca de 1 de cada 5 sesiones, casi el doble |
+| Consecuencia | si bajaran al nivel de las otras, serían unas 8 complicaciones menos en 6 meses |
+| Decisión | revisarlas este mes |
+
+Un analista junior entrega el primer nivel. Uno bueno llega al quinto.
+
+La cuenta de las 8: 84 sesiones × (21.4% - 11.3%) = 8.5. **Muéstrala** y di su supuesto: que la diferencia se deba a las máquinas.
+
+#### Plantilla de una página
+1. Título que **es** la conclusión.
+2. Tres viñetas con número y comparación.
+3. Un gráfico.
+4. Recomendación: qué, quién, cuándo.
+5. Límites, en dos líneas.
+6. Enlace a las consultas.
+
+#### Defensa oral: las preguntas que vienen
+| Preguntan | Preparas |
+|---|---|
+| ¿Cómo sabes que no es casualidad? | prueba, intervalo o tamaño de los grupos |
+| ¿No será que esos pacientes son más graves? | reconocerlo, y cómo lo comprobarías |
+| ¿Por qué no usaste un modelo? | la pregunta se respondía con una comparación |
+| ¿Qué harías con una semana más? | dos ideas concretas |
+
+Para la segunda: *"Es posible, y con estos datos no puedo separarlo. Lo comprobaría comparando a los mismos pacientes en las dos máquinas."* Esa respuesta vale más que cualquier gráfico.
+
+#### Límites que no te restan
+Débil: *"Los datos son pocos y quizás esté mal"*. Firme: *"Con 84 sesiones, la diferencia es clara en el tiempo observado; no permite saber la causa"*.
+
+### Errores comunes
+- **Contar tu proceso en orden cronológico.** Al gerente le importa el final.
+- **Decimales de más.** 21.4% está bien; 21.4286%, no.
+- **Seis gráficos.** Dos.
+- **"Se recomienda mejorar".**
+
+### Ejercicios
+
+**Ejercicio.** Escribe `impacto(n, tasa_actual, tasa_meta)`: cuántos casos se evitarían, redondeado a entero, y nunca negativo. Las tasas van en porcentaje.
+
+**Solución.** 
+```python
+def impacto(n, tasa_actual, tasa_meta):
+    return max(0, round(n * (tasa_actual - tasa_meta) / 100))
+```
+
 ### Pasos de hoy
 - [ ] Escribe tu resumen con la pirámide, en una página.
 - [ ] Deja solo 2 gráficos, con título de conclusión.
@@ -9220,6 +17146,37 @@ Autoevaluación de 0 a 2 puntos por fila:
 
 9 o más: listo para mostrar. Menos de 7: rehaz lo más flojo.
 
+### Más a fondo
+#### Con los ojos de un reclutador técnico
+Tiene 8 pruebas para revisar en una tarde. Dedica 5 minutos a cada una:
+- **Minuto 1**: ¿leyó la pregunta? Busca la respuesta en la primera página.
+- **Minuto 2**: revisa **un** número contra tus consultas. Si no cuadra, se acabó.
+- **Minuto 3**: ¿el código se entiende?, ¿corre?
+- **Minuto 4**: ¿escribió supuestos y límites?
+- **Minuto 5**: ¿lo pondría frente a un cliente?
+
+#### Ordenar las correcciones
+| | Rápido | Lento |
+|---|---|---|
+| **Cambia la conclusión** | ya | ya |
+| **Ayuda a entender** | hoy | si hay tiempo |
+| **Gusto personal** | quizá | no |
+
+#### Pedir opinión a distancia
+> Hola, [nombre]. Hice un análisis de práctica de una página. ¿Me regalas 5 minutos? Solo dime dos cosas: cuál crees que es la conclusión, y en qué parte te perdiste. No hace falta que sepas del tema.
+
+#### Convertirlo en muestra de trabajo
+Pon el enunciado (di que es un caso de práctica con datos simulados), tu página, los gráficos y las consultas. Muchas ofertas piden "un ejemplo de tu trabajo", y la mayoría no tiene nada para enviar.
+
+#### Repítelo
+Haz el mismo simulacro en un mes, con otro conjunto de datos y 75 minutos. Compara las dos tablas de autoevaluación: ver tu avance por escrito da mucha confianza.
+
+### Errores comunes
+- **Discutir la crítica.** Si no lo entendió, el texto no lo decía.
+- **Pedir opinión solo a quien te quiere.**
+- **Corregir 15 cosas pequeñas** y dejar la grande.
+- **Publicar una prueba real de una empresa.** Puede ser confidencial. Publica la tuya de práctica.
+
 ### Pasos de hoy
 - [ ] Autoevalúate con la tabla.
 - [ ] Pide opinión a una persona técnica y a una que no lo sea.
@@ -9238,6 +17195,82 @@ Autoevaluación de 0 a 2 puntos por fila:
 
 - **¿Qué haces mientras te dan una crítica?**
   Escuchar, anotar y agradecer, sin defenderse.
+
+
+## Examen de la semana 21
+
+1. ¿Quién decide qué se construye primero en Scrum?
+   - a) El Scrum Master
+   - b) El desarrollador con más experiencia
+   - c) Todos por votación
+   - d) El Product Owner
+
+2. Recibes pedidos sueltos de cinco áreas todo el día. ¿Qué conviene?
+   - a) Scrum con sprints de 4 semanas
+   - b) Kanban con límite de tareas en curso
+   - c) Sin método
+   - d) Un plan anual
+
+3. El equipo cerró 20, 16 y 24 puntos. ¿Cuánto planeas?
+   - a) 60
+   - b) 30
+   - c) Unos 20
+   - d) 24
+
+4. El burndown sube a mitad del sprint. ¿Qué pasó?
+   - a) Terminaron antes
+   - b) El equipo es lento
+   - c) Está mal calculado
+   - d) Agregaron trabajo
+
+5. "¿Has trabajado con Scrum?", y no. ¿Mejor respuesta?
+   - a) No
+   - b) Digo que no formalmente, cuento lo que sí hice y cómo me adaptaría
+   - c) Es muy fácil, lo aprendo en un día
+   - d) Sí, lo manejo perfecto
+
+6. La gerencia afirma que las complicaciones suben. ¿Qué haces primero?
+   - a) Buscar la causa
+   - b) Proponer una solución
+   - c) Verificar con conteo y porcentaje por mes
+   - d) Entrenar un modelo
+
+7. El enunciado es ambiguo y no puedes preguntar. ¿Qué haces?
+   - a) Hago todas las versiones posibles
+   - b) Escribo el supuesto y sigo
+   - c) Elijo una y no digo nada
+   - d) Dejo esa parte en blanco
+
+8. ¿Qué va primero en un resumen para la gerencia?
+   - a) Los agradecimientos
+   - b) La conclusión
+   - c) La metodología
+   - d) La descripción de los datos
+
+9. ¿Cuál es la mejor recomendación?
+   - a) Mejorar los procesos
+   - b) Capacitar al personal
+   - c) Hacer más análisis
+   - d) Revisar las máquinas HD-100 de Norte este mes, empezando por la 1
+
+10. ¿Qué pregunta te da la mejor crítica?
+   - a) "¿Está bonito?"
+   - b) "¿Qué te parece?"
+   - c) "¿Cuál crees que es la conclusión?"
+   - d) "¿Te gustó?"
+
+**Respuestas**
+
+- 1d: Ordena el backlog según el valor.
+- 2b: Es trabajo de flujo continuo.
+- 3c: El promedio reciente es la mejor guía.
+- 4d: Lo que falta solo aumenta si entran tareas nuevas.
+- 5b: Honesta y con prueba. La siguiente pregunta siempre pide detalles.
+- 6c: Puede que solo haya más sesiones.
+- 7b: Protege tu trabajo y muestra criterio.
+- 8b: Es la regla de la pirámide.
+- 9d: Dice qué, dónde y cuándo.
+- 10c: Si no la dicen, el documento no la comunica.
 
 
 # Semana 22: Entrevistas técnicas: SQL y Python
@@ -9274,6 +17307,40 @@ GROUP BY m.sede;
 ```
 `SUM(SUM(x)) OVER ()`: suma por grupo, y luego la suma de todos los grupos.
 
+### Más a fondo
+#### Dos formatos, dos estrategias
+| | En vivo con una persona | Plataforma con cronómetro |
+|---|---|---|
+| Qué miran | cómo razonas | si el resultado es correcto |
+| Preguntar | sí, siempre | no puedes: lee dos veces |
+| Error pequeño | lo corriges hablando | reprueba el caso |
+| Estrategia | simple primero, mejora después | empieza por las que dominas |
+
+#### Preguntas que siempre debes hacer
+¿Puede haber empates? ¿Nulos cuentan como cero o se excluyen? ¿Una fila es una persona o un evento? ¿Qué rango de fechas? ¿Incluyo a los que no tienen registros?
+
+#### Revisar en 30 segundos
+1. ¿Cuántas filas esperaba? 2. ¿El JOIN multiplicó filas? 3. ¿Qué pasa con los nulos? 4. ¿Dividí enteros? 5. ¿El orden es el que pidieron?
+
+#### Islas: el patrón que separa niveles
+Encontrar **rachas** de días seguidos. El truco: a cada fecha réstale su número de fila. En una racha, el resultado es siempre el mismo.
+```sql
+WITH d AS (SELECT DISTINCT fecha FROM sesiones),
+n AS (SELECT fecha, DATE(fecha, '-' || ROW_NUMBER() OVER (ORDER BY fecha) || ' days') AS grupo FROM d)
+SELECT MIN(fecha) AS desde, MAX(fecha) AS hasta, COUNT(*) AS dias_seguidos
+FROM n GROUP BY grupo ORDER BY dias_seguidos DESC LIMIT 3;
+```
+Sirve para: días consecutivos usando una app, máquinas sin fallar, pacientes que no faltaron.
+
+#### Verbalizar, en una frase por paso
+*"Voy a numerar las sesiones de cada paciente por fecha. Con eso me quedo con la primera. Ahora la uno con pacientes para traer el nombre. Reviso: deberían salir 16 filas."*
+
+### Errores comunes
+- **Escribir sin decir el plan.** Si te equivocas, nadie sabe qué intentabas.
+- **`WHERE` con una función de agregación.** Va en `HAVING`.
+- **`WHERE r = 1` en la misma consulta donde creas la ventana.** Necesitas una CTE.
+- **`NOT IN` con nulos.** Devuelve vacío. Usa `NOT EXISTS`.
+
 ### Ejercicios
 
 **Ejercicio.** (10 min) Segundo Kt/V más alto de toda la tabla, sin repetir valores. Columna `ktv`.
@@ -9306,6 +17373,31 @@ SELECT p.nombre, ROUND(MAX(CASE WHEN z=1 THEN peso_pre END)
                      - MAX(CASE WHEN a=1 THEN peso_pre END), 1) AS cambio
 FROM t JOIN pacientes p ON p.id = t.paciente_id
 GROUP BY p.id, p.nombre;
+```
+
+**Ejercicio.** (12 min) Para cada paciente, el **mayor número de días** entre dos sesiones seguidas. Muestra `paciente_id` y `max_dias` (entero), de mayor a menor y luego por paciente. Solo quienes tengan más de una sesión.
+
+**Solución.** 
+```sql
+WITH t AS (
+  SELECT paciente_id,
+         JULIANDAY(fecha) - JULIANDAY(LAG(fecha) OVER (PARTITION BY paciente_id ORDER BY fecha)) AS dias
+  FROM sesiones)
+SELECT paciente_id, CAST(MAX(dias) AS INTEGER) AS max_dias
+FROM t WHERE dias IS NOT NULL
+GROUP BY paciente_id ORDER BY max_dias DESC, paciente_id;
+```
+
+**Ejercicio.** (10 min) Por cada sede, el paciente con más sesiones: `sede`, `nombre`, `n`. Si hay empate, muestra todos.
+
+**Solución.** 
+```sql
+WITH c AS (
+  SELECT m.sede, p.nombre, COUNT(*) AS n,
+         RANK() OVER (PARTITION BY m.sede ORDER BY COUNT(*) DESC) AS r
+  FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id JOIN pacientes p ON p.id = s.paciente_id
+  GROUP BY m.sede, p.id, p.nombre)
+SELECT sede, nombre, n FROM c WHERE r = 1;
 ```
 
 ### Pasos de hoy
@@ -9373,6 +17465,50 @@ def agregar(x, lista=[]):        # error clásico
 print(agregar(1), agregar(2), "<- se comparte la misma lista")
 ```
 
+### Más a fondo
+#### Diccionario SQL y pandas
+| SQL | pandas |
+|---|---|
+| `WHERE ktv < 1.2` | `df[df.ktv < 1.2]` |
+| `SELECT a, b` | `df[["a", "b"]]` |
+| `ORDER BY x DESC LIMIT 5` | `df.nlargest(5, "x")` |
+| `GROUP BY g` con promedio y conteo | `df.groupby("g").agg(m=("x", "mean"), n=("x", "size"))` |
+| `HAVING COUNT(*) > 5` | `r[r.n > 5]` después |
+| `LEFT JOIN` | `a.merge(b, on="id", how="left")` |
+| `ROW_NUMBER()` por grupo | `df.sort_values("f").groupby("g").cumcount() + 1` |
+| `LAG(x)` | `df.groupby("g").x.shift(1)` |
+| `CASE WHEN` | `np.where(...)` o `np.select(...)` |
+| `COUNT(DISTINCT x)` | `df.x.nunique()` |
+| `UNION ALL` | `pd.concat([a, b])` |
+
+#### Texto
+```python
+import pandas as pd
+s = pd.Series([" Ana  TORRES ", "luis pérez", None])
+print(s.str.strip().str.replace(r"\s+", " ", regex=True).str.title().tolist())
+print(s.str.contains("ana", case=False, na=False).tolist())
+print("S1_L002_R1.fastq.gz".split("_"), "|", "-".join(["2026", "01"]), "|", f"{0.2143:.1%}", "|", f"{82435000:,}")
+```
+
+#### Fechas
+```python
+from datetime import date, datetime, timedelta
+a, b = date(2026, 1, 5), datetime.strptime("28/03/2026", "%d/%m/%Y").date()
+print((b - a).days, "días |", a + timedelta(weeks=2), "|", b.strftime("%Y-%m"), "|", b.isoweekday(), "(6 = sábado)")
+```
+
+#### Costo de una mala costumbre
+`for i, fila in df.iterrows()` es lo primero que un entrevistador marca. Casi siempre hay una operación directa sobre la columna, cientos de veces más rápida.
+
+#### Explicar mientras escribes
+Di la **entrada**, la **salida** y un **ejemplo pequeño** antes de escribir. Después prueba con tres casos: normal, vacío y extremo.
+
+### Errores comunes
+- **`and` y `or` entre columnas.** Van `&` y `|`, con paréntesis.
+- **`df[df.a > 1]["b"] = 0`.** No cambia nada. Usa `df.loc[df.a > 1, "b"] = 0`.
+- **`merge` con llaves repetidas a los dos lados.** Multiplica filas. Usa `validate="many_to_one"`.
+- **`groupby` descarta los nulos** de la llave. Agrega `dropna=False` si te importan.
+
 ### Ejercicios
 
 **Ejercicio.** Escribe `es_palindromo_adn(s)`: verdadero si la secuencia es igual a su reversa complementaria (como los sitios de restricción).
@@ -9404,6 +17540,28 @@ def agregar(x, lista=None):
     lista = [] if lista is None else lista
     lista.append(x)
     return lista
+```
+
+**Ejercicio.** Escribe `resumen(df)`: con las columnas `paciente_id`, `fecha`, `ktv`, devuelve un DataFrame con `paciente_id`, `n` (sesiones) y `cambio` (último Kt/V menos el primero, por fecha, a 2 decimales), ordenado por `paciente_id`. Ignora filas sin Kt/V.
+
+**Solución.** 
+```python
+import pandas as pd
+def resumen(df):
+    r = (df.dropna(subset=["ktv"]).sort_values("fecha")
+           .groupby("paciente_id").ktv.agg(n="size", primero="first", ultimo="last").reset_index())
+    r["cambio"] = (r.ultimo - r.primero).round(2)
+    return r[["paciente_id", "n", "cambio"]]
+```
+
+**Ejercicio.** Escribe `contar_palabras(texto)`: diccionario con cuántas veces sale cada palabra, sin mayúsculas ni signos `.,;:`. Una clásica de entrevista.
+
+**Solución.** 
+```python
+from collections import Counter
+def contar_palabras(texto):
+    for s in ".,;:": texto = texto.replace(s, " ")
+    return dict(Counter(texto.lower().split()))
 ```
 
 ### Pasos de hoy
@@ -9462,6 +17620,42 @@ FROM inicio i JOIN activos a ON a.paciente_id = i.paciente_id
 GROUP BY i.cohorte, a.mes ORDER BY i.cohorte, a.mes;
 ```
 
+### Más a fondo
+#### La tabla de cohortes con porcentaje
+```sql
+WITH ini AS (SELECT paciente_id, MIN(fecha) AS f0 FROM sesiones GROUP BY paciente_id),
+act AS (
+  SELECT DISTINCT s.paciente_id, strftime('%Y-%m', i.f0) AS cohorte,
+    (strftime('%Y', s.fecha) - strftime('%Y', i.f0)) * 12 + strftime('%m', s.fecha) - strftime('%m', i.f0) AS mes_n
+  FROM sesiones s JOIN ini i USING (paciente_id))
+SELECT cohorte, mes_n, COUNT(*) AS activos,
+  ROUND(100.0 * COUNT(*) / FIRST_VALUE(COUNT(*)) OVER (PARTITION BY cohorte ORDER BY mes_n), 0) AS retencion
+FROM act GROUP BY cohorte, mes_n ORDER BY cohorte, mes_n;
+```
+`mes_n` es "meses desde que empezó": 0, 1, 2… Así se comparan cohortes de fechas distintas. `FIRST_VALUE` trae el tamaño del mes 0, que es el 100%.
+
+En esta base todos empezaron en enero y siguieron, así que verás 100% en todos los meses. En una app real la columna baja: 100, 62, 45, 40… y lo que importa es **dónde se estabiliza**.
+
+#### Tasas en subgrupos: el denominador
+"Porcentaje de complicaciones por sede" puede significar: de las sesiones de **esa** sede (tasa) o del total de complicaciones (participación). Son números distintos y ambos son válidos. **Pregunta cuál quieren.**
+
+#### Fechas en problemas de negocio
+- *Últimos 30 días*: ¿desde hoy o desde la última fecha de la tabla? Con datos históricos, lo segundo.
+- *Mes en curso*: está incompleto. Compáralo con los **mismos días** del mes anterior.
+- *Semana*: ¿empieza lunes o domingo?
+
+#### Optimizar una consulta que ya funciona
+1. Filtrar antes de unir. 2. Pedir solo las columnas necesarias. 3. Quitar funciones sobre la columna filtrada (`fecha >= '2026-01-01'`, no `YEAR(fecha) = 2026`). 4. Cambiar la subconsulta que se repite por fila por una ventana o un JOIN. 5. Índice en lo que filtras y unes. Dilas en ese orden, y agrega: *"y lo compruebo con EXPLAIN"*.
+
+#### Ventana en vez de autounión
+"Sesiones por encima del promedio de su paciente": con autounión son dos lecturas de la tabla; con `AVG(ktv) OVER (PARTITION BY paciente_id)`, una.
+
+### Errores comunes
+- **Cohorte definida por la fecha equivocada**: ingreso, primera sesión o registro. Aclara.
+- **Meses sin actividad desaparecen** en lugar de mostrar 0. Necesitas una tabla de meses.
+- **Embudo con personas repetidas.** Cuenta distintos.
+- **Restar meses como texto.**
+
 ### Ejercicios
 
 **Ejercicio.** Autounión: pares de máquinas distintas del mismo modelo y la misma sede. Muestra `a`, `b` (los dos id) y `modelo`, sin repetir pares.
@@ -9488,6 +17682,28 @@ FROM sesiones;
 SELECT strftime('%Y-%m', fecha) AS mes,
        ROUND(100.0 * COUNT(complicacion) / COUNT(*), 1) AS pct
 FROM sesiones GROUP BY mes;
+```
+
+**Ejercicio.** (12 min) Sesiones con un `ktv` menor en 0.15 o más que el promedio de su propio paciente. Muestra `id`, `paciente_id`, `ktv` y `promedio` (2 decimales).
+
+**Solución.** 
+```sql
+WITH t AS (
+  SELECT id, paciente_id, ktv, AVG(ktv) OVER (PARTITION BY paciente_id) AS prom
+  FROM sesiones WHERE ktv IS NOT NULL)
+SELECT id, paciente_id, ktv, ROUND(prom, 2) AS promedio
+FROM t WHERE prom - ktv >= 0.15;
+```
+
+**Ejercicio.** (12 min) Participación: qué porcentaje de **todas** las complicaciones aporta cada `sede`, y también su `tasa` (complicaciones sobre sus propias sesiones). Muestra `sede`, `participacion`, `tasa`, con 1 decimal.
+
+**Solución.** 
+```sql
+SELECT m.sede,
+       ROUND(100.0 * COUNT(s.complicacion) / SUM(COUNT(s.complicacion)) OVER (), 1) AS participacion,
+       ROUND(100.0 * COUNT(s.complicacion) / COUNT(*), 1) AS tasa
+FROM sesiones s JOIN maquinas m ON m.id = s.maquina_id
+GROUP BY m.sede;
 ```
 
 ### Pasos de hoy
@@ -9556,6 +17772,42 @@ s = pd.Series(np.random.default_rng(0).choice(["Norte", "Centro", "Sur"], 200_00
 print(f"Texto {s.memory_usage(deep=True)/1e6:.1f} MB   categoría {s.astype('category').memory_usage(deep=True)/1e6:.1f} MB")
 ```
 
+### Más a fondo
+#### Costo de lo que usas todos los días
+| Operación | Lista | Diccionario o conjunto |
+|---|---|---|
+| ¿Está x? | O(n) | O(1) |
+| Agregar al final | O(1) | O(1) |
+| Insertar al inicio | O(n) (usa `deque`) | no aplica |
+| Traer por posición | O(1) | no aplica |
+| Traer por clave | O(n) | O(1) |
+| Ordenar | O(n log n) | no aplica |
+
+#### Vectorizado contra apply
+```python
+import pandas as pd, numpy as np, time
+d = pd.DataFrame({"pre": np.random.default_rng(0).normal(72, 9, 60_000)}); d["post"] = d.pre - 2.5
+def ms(f): t = time.perf_counter(); f(); return (time.perf_counter() - t) * 1000
+a = ms(lambda: d.apply(lambda r: r.pre - r.post, axis=1)); b = ms(lambda: d.pre - d.post)
+print(f"apply: {a:.0f} ms | directo: {b:.2f} ms | {a/b:.0f} veces más rápido")
+```
+`apply` con `axis=1` es un ciclo de Python disfrazado. Orden de preferencia: operación de columnas, `np.where` o `np.select`, métodos `.str` y `.dt`, `map` con diccionario, y `apply` al final.
+
+#### ¿Cuándo está bien un ciclo doble?
+Con 200 × 200 son 40.000 pasos: instantáneo. Con 100.000 × 100.000 son 10.000 millones: horas. Si el tamaño no va a crecer, déjalo simple.
+
+#### Los tres trucos que resuelven la mayoría
+1. **Diccionario** para recordar lo ya visto (dos que suman, duplicados). 2. **Ordenar primero** y comparar vecinos (fechas, intervalos). 3. **Ventana que se desliza** (suma de k seguidos: resta el que sale, suma el que entra).
+
+#### Decir la complejidad en voz alta
+*"Recorro la lista una vez y cada búsqueda en el diccionario es constante, así que es O(n) en tiempo. Uso memoria extra O(n) para el diccionario. Podría ahorrarla ordenando, pero pasaría a O(n log n)."* Esa última frase, el **intercambio**, es la que da puntos.
+
+### Errores comunes
+- **Optimizar sin medir.** `%timeit` en un notebook lo dice en 5 segundos.
+- **Concatenar texto o DataFrames en un ciclo.** Junta en una lista y une al final.
+- **Olvidar el costo escondido**: `sorted`, `in`, `list.pop(0)`, un corte de lista.
+- **Cargar 50 columnas para usar 3.**
+
 ### Ejercicios
 
 **Ejercicio.** ¿Qué complejidad tiene? `for x in a: if x in lista_b: ...`
@@ -9565,6 +17817,33 @@ print(f"Texto {s.memory_usage(deep=True)/1e6:.1f} MB   categoría {s.astype('cat
 **Ejercicio.** Un archivo de 12 GB y tienes 8 GB de memoria. ¿Qué haces?
 
 **Solución.** Leer solo las columnas necesarias, procesar por partes (`chunksize`), pasarlo a Parquet, o usar DuckDB o Polars, que manejan datos más grandes que la memoria.
+
+**Ejercicio.** Escribe `max_ventana(v, k)`: la mayor suma de `k` elementos seguidos, recorriendo la lista **una sola vez** (O(n)). Si hay menos de `k`, devuelve `None`.
+
+**Solución.** 
+```python
+def max_ventana(v, k):
+    if len(v) < k: return None
+    s = mejor = sum(v[:k])
+    for i in range(k, len(v)):
+        s += v[i] - v[i - k]          # entra uno, sale otro
+        mejor = max(mejor, s)
+    return mejor
+```
+
+**Ejercicio.** Escribe `unir_periodos(p)`: une intervalos `(inicio, fin)` que se cruzan o se tocan. Por ejemplo, hospitalizaciones que se solapan.
+
+**Solución.** 
+```python
+def unir_periodos(p):
+    r = []
+    for ini, fin in sorted(p):                    # ordenar primero lo hace fácil
+        if r and ini <= r[-1][1]:
+            r[-1] = (r[-1][0], max(r[-1][1], fin))
+        else:
+            r.append((ini, fin))
+    return r
+```
 
 ### Pasos de hoy
 - [ ] Ejecuta el ejemplo y duplica `n`. ¿Cuánto crece cada tiempo?
@@ -9617,6 +17896,33 @@ Nunca inventes. *"No lo he usado. Entiendo que sirve para X. Yo lo resolvería a
 > *Resuelvo*: calcularía antes el tamaño de muestra. Riesgo: pacientes del mismo turno conversan y se mezclan los grupos; podría asignar por turno.
 > *Cierro*: si sube al menos 3 puntos sin más quejas, lo extendería a todos.
 
+### Más a fondo
+#### Casos frecuentes y su esqueleto
+| Caso | Métrica principal | De control | Trampa |
+|---|---|---|---|
+| ¿Funcionó la campaña? | ventas adicionales contra un grupo sin campaña | devoluciones | estacionalidad |
+| ¿Lanzamos la nueva versión? | conversión | tiempo de carga, quejas | efecto novedad |
+| ¿Por qué bajaron los usuarios? | activos por segmento | registros nuevos | cambio en cómo se mide |
+| ¿Cómo mides la calidad de una clínica? | desenlaces ajustados por gravedad | seguridad, satisfacción | la clínica con casos más graves parece peor |
+
+#### Árbol de una métrica
+Ingresos = pacientes × sesiones por paciente × valor por sesión. Cuando algo baja, no opines: **abre el árbol** y mira cuál de los tres cambió. Es la forma más rápida de sonar como un analista con experiencia.
+
+#### Prepararte para el detalle de tu proyecto
+Para cada uno, sin mirar: número de filas y columnas, de dónde salieron los datos, tu métrica con su valor, la línea base, una decisión que tomaste y su alternativa, y un error que cometiste. Escríbelo en una ficha de media página.
+
+#### Estimar sin datos
+*"¿Cuántas sesiones de hemodiálisis se hacen al año en Colombia?"* Muestra el camino: *"Si unas 30.000 personas están en hemodiálisis, con 3 sesiones por semana y 52 semanas, son cerca de 4.7 millones. El dato que más pesa y menos conozco es el primero; lo buscaría en la Cuenta de Alto Costo."* Buscan la lógica, no el número.
+
+#### Validar tu propia respuesta
+Al terminar: *"¿Tiene sentido?, ¿qué me haría cambiar de opinión?"*. Decirlo en voz alta deja una excelente impresión.
+
+### Errores comunes
+- **Lanzarte a responder** sin una pregunta previa.
+- **Diez métricas.** Una principal.
+- **Olvidar el grupo de comparación.** Sin él no hay efecto.
+- **Rendirte con "no sé".** Di qué sí sabes y cómo lo averiguarías.
+
 ### Ejercicios
 
 **Ejercicio.** "Las reservas cayeron 20% esta semana. ¿Qué haces?"
@@ -9626,6 +17932,10 @@ Nunca inventes. *"No lo he usado. Entiendo que sirve para X. Yo lo resolvería a
 **Ejercicio.** "¿Has usado Snowflake?" (y no lo has usado)
 
 **Solución.** "No todavía. Es un almacén en la nube y he usado BigQuery, que trabaja con ideas parecidas: almacenamiento y cómputo separados y SQL estándar. Me tomaría pocos días adaptarme a sus diferencias."
+
+**Ejercicio.** "Los ingresos de la unidad cayeron 15%". Usa el árbol: pacientes 200 → 198, sesiones por paciente 12 → 10.3, valor 340.000 → 340.000. ¿Dónde está el problema?
+
+**Solución.** Pacientes: -1%. Valor: igual. **Sesiones por paciente: -14%.** Los pacientes siguen, pero asisten menos. Siguiente paso: ¿es en una sede o turno?, ¿hubo máquinas fuera de servicio, transporte, festivos? Y además del ingreso, hay un riesgo clínico que atender ya.
 
 ### Pasos de hoy
 - [ ] Responde en voz alta los 2 casos, con los 4 pasos.
@@ -9677,6 +17987,38 @@ Problemas para tu simulacro (15 minutos cada uno):
 1. **SQL**: por cada enfermero, el porcentaje de sesiones con complicación y su puesto, solo si tiene 20 sesiones o más.
 2. **Python**: dada una lista de `(paciente, fecha)`, encontrar quién pasó más de 14 días sin sesión.
 
+### Más a fondo
+#### Tu ambiente, listo
+| Qué | Cómo |
+|---|---|
+| Internet | cable si puedes; celular con datos de respaldo |
+| Pantalla | comparte **una ventana**, no todo el escritorio |
+| Letra | tamaño 16 o más |
+| Ventanas | cierra correo, chats y pestañas personales |
+| Papel y lápiz | para dibujar el problema |
+| Editor | sin autocompletar con IA, salvo que lo permitan |
+
+#### Ritmo
+Empieza a hablar en los primeros 10 segundos. Silencios de hasta 10 segundos son normales. Si necesitas más, avisa: *"Voy a pensar esto un momento"*. Si escribes 3 minutos callado, el entrevistador se pierde.
+
+#### Mirada y voz
+Mira a la **cámara** cuando hablas y a la pantalla cuando escribes. Pon la ventana de la videollamada justo debajo de la cámara. Habla un poco más lento de lo que te sale.
+
+#### Hoja de evaluación (0 a 2 cada una)
+Repitió el problema. Preguntó. Dijo el plan. Funcionó. Revisó casos borde. Explicó la complejidad o los supuestos. Manejó bien un bloqueo. **10 o más de 14: listo.**
+
+#### Cuando te dan una pista
+Acéptala y dilo: *"Buena idea, así evito el segundo ciclo"*. Las pistas son parte de la prueba: miran si sabes trabajar con otra persona. Ignorarlas es peor que no saber.
+
+#### Plan de mejora, de una cosa
+Elige **el** punto más bajo y practica solo ese durante una semana. Vuelve a grabarte. Cambiar tres hábitos a la vez no funciona.
+
+### Errores comunes
+- **Pedir perdón cada minuto.** Corrige y sigue.
+- **Decir "listo" sin probar.**
+- **Quedarte en silencio cuando no sabes.**
+- **Usar ayuda no permitida.** Se nota en los ojos y en la siguiente pregunta, y cierra la puerta para siempre.
+
 ### Ejercicios
 
 **Ejercicio.** Resuelve el problema 1 aquí. Columnas: `nombre`, `pct` (1 decimal), `puesto` (1 = más complicaciones).
@@ -9703,6 +18045,20 @@ s.sort()
 print({a[0] for a, b in zip(s, s[1:]) if a[0] == b[0] and (b[1] - a[1]).days > 14})
 ```
 
+**Ejercicio.** Problema de simulacro en Python (15 min, en voz alta): `inasistencias(s, dias)`: recibe `[(paciente, fecha)]` con fechas `date` y devuelve un diccionario con el mayor intervalo en días de cada paciente que haya superado `dias`.
+
+**Solución.** 
+```python
+from datetime import date
+def inasistencias(s, dias):
+    r, o = {}, sorted(s)
+    for (p1, f1), (p2, f2) in zip(o, o[1:]):
+        d = (f2 - f1).days
+        if p1 == p2 and d > dias:
+            r[p1] = max(d, r.get(p1, 0))
+    return r
+```
+
 ### Pasos de hoy
 - [ ] Grábate resolviendo los dos problemas.
 - [ ] Mira la grabación completa y llena el conteo.
@@ -9720,6 +18076,82 @@ print({a[0] for a, b in zip(s, s[1:]) if a[0] == b[0] and (b[1] - a[1]).days > 1
 
 - **¿Qué revisas antes de decir "listo"?**
   Que el resultado tenga sentido: filas, nulos, duplicados y casos borde.
+
+
+## Examen de la semana 22
+
+1. ¿Qué es lo primero que haces ante un problema de SQL en vivo?
+   - a) Pedir más tiempo
+   - b) Escribir SELECT
+   - c) Repetirlo con tus palabras y preguntar por empates y nulos
+   - d) Buscar la solución más corta
+
+2. Quieres la primera sesión de cada paciente con `ROW_NUMBER`. ¿Dónde filtras `= 1`?
+   - a) En el WHERE de la misma consulta
+   - b) En el ORDER BY
+   - c) En el HAVING
+   - d) En una consulta externa o CTE
+
+3. ¿Cuál es el equivalente de `LAG(x)` por grupo en pandas?
+   - a) `df.x.diff()`
+   - b) `df.groupby("g").x.shift(1)`
+   - c) `df.groupby("g").first()`
+   - d) `df.x.rolling(1)`
+
+4. ¿Qué está mal en `df[df.a > 1]["b"] = 0`?
+   - a) Faltan paréntesis
+   - b) Cambia una copia; hay que usar `df.loc[df.a > 1, "b"] = 0`
+   - c) Nada
+   - d) Debe ser `==`
+
+5. ¿Qué es la retención de una cohorte en el mes 3?
+   - a) Los usuarios nuevos del mes 3
+   - b) Las ventas del mes 3
+   - c) Los que abandonaron
+   - d) El porcentaje del grupo inicial que sigue activo tres meses después
+
+6. ¿Qué filtro permite usar un índice en `fecha`?
+   - a) `YEAR(fecha) = 2026`
+   - b) `fecha LIKE '%2026%'`
+   - c) `TO_CHAR(fecha, 'YYYY') = '2026'`
+   - d) `fecha >= '2026-01-01' AND fecha < '2027-01-01'`
+
+7. `if x in lista` dentro de un ciclo es O(n²). ¿Cómo lo mejoras?
+   - a) Ordenando la lista de mayor a menor
+   - b) Con try y except
+   - c) Con dos ciclos
+   - d) Convirtiendo la lista en un conjunto
+
+8. ¿Cuál es la forma más rápida de restar dos columnas en pandas?
+   - a) Un ciclo for
+   - b) `iterrows()`
+   - c) `df.a - df.b`
+   - d) `df.apply(lambda r: r.a - r.b, axis=1)`
+
+9. Los ingresos cayeron 15%. ¿Qué haces primero?
+   - a) Preguntar de quién es la culpa
+   - b) Entrenar un modelo de predicción
+   - c) Verificar el dato y abrirlo en sus componentes
+   - d) Proponer un descuento
+
+10. Te dan una pista durante la entrevista. ¿Qué haces?
+   - a) Digo que ya lo sabía
+   - b) Borro todo
+   - c) La ignoro para mostrar independencia
+   - d) La tomo y explico por qué ayuda
+
+**Respuestas**
+
+- 1c: Muestra cómo piensas y evita resolver otra cosa.
+- 2d: Las ventanas se calculan después del WHERE.
+- 3b: `diff` da la diferencia ya calculada, y sin grupo.
+- 4b: Es la asignación encadenada.
+- 5d: El 100% es el tamaño del grupo en el mes 0.
+- 6d: Una función sobre la columna impide usar el índice.
+- 7d: Buscar en un conjunto es O(1).
+- 8c: `apply` con axis=1 es un ciclo escondido.
+- 9c: Pacientes, sesiones por paciente y valor: uno de los tres lo explica.
+- 10d: Miran si sabes trabajar con otra persona.
 
 
 # Semana 23: Entrevistas de comportamiento y storytelling
@@ -9754,6 +18186,42 @@ Modelo para que veas la forma (reemplázalo por una historia **tuya y real**):
 > **A.** Revisé qué alarma implicaba más riesgo, atendí esa primero, le indiqué a un compañero qué vigilar en la otra y dejé registro de lo ocurrido. Después propuse una lista corta para priorizar alarmas.
 > **R.** Las dos sesiones terminaron sin complicaciones. Aprendí a decidir rápido con un criterio claro, y es lo mismo que hago hoy cuando varias tareas de datos parecen urgentes.
 
+### Más a fondo
+#### Encontrar tus historias: 8 preguntas
+Contesta cada una con una situación real, en una línea:
+1. ¿Cuándo tuve que decidir rápido con poca información?
+2. ¿Qué error cometí y qué cambié después?
+3. ¿A quién le enseñé algo difícil?
+4. ¿Cuándo no estuve de acuerdo y cómo terminó?
+5. ¿Qué mejoré sin que me lo pidieran?
+6. ¿Qué aprendí solo y cómo?
+7. ¿Cuándo tuve demasiadas cosas para el mismo día?
+8. ¿De qué trabajo estoy más orgulloso?
+
+Ya tienes 8 historias en borrador. Con 5 buenas cubres casi cualquier entrevista.
+
+#### Reparto del tiempo
+| Parte | Segundos |
+|---|---|
+| Situación | 15 a 20 |
+| Tarea | 10 |
+| **Acción** | 50 a 60 |
+| Resultado y aprendizaje | 20 a 25 |
+
+Si la situación pasa de 30 segundos, ya perdiste a quien escucha.
+
+#### Cuantificar sin inventar
+No siempre hay porcentaje. También sirven: cuántas personas, cuántas veces por semana, cuánto tardaba antes y después, si lo siguen usando, qué dijo el jefe. *"El equipo lo sigue usando"* es un gran resultado.
+
+#### La pregunta del error
+Es la que más temen, y la que más confianza da. Estructura: error **real** (no "soy perfeccionista"), cómo lo detecté, qué hice **ese día** y qué cambié para que no se repita. En salud: cuenta algo sin daño a pacientes y sin datos que identifiquen a nadie.
+
+### Errores comunes
+- **"Hicimos".** Di qué hiciste **tú** y reconoce al equipo una vez.
+- **Una historia para todo.** Prepara cinco.
+- **Culpar a otros.**
+- **Terminar sin decir qué aprendiste.**
+
 ### Ejercicios
 
 **Ejercicio.** ¿Qué falla? *"Teníamos un problema con los datos, trabajamos muy duro en equipo y al final salió bien."*
@@ -9763,6 +18231,10 @@ Modelo para que veas la forma (reemplázalo por una historia **tuya y real**):
 **Ejercicio.** Transforma este resultado: "quedó mejor".
 
 **Solución.** Con algo comprobable: "pasó de revisarse una vez al mes a revisarse cada semana", o "el equipo lo siguió usando". Si no tienes número, describe el cambio. No lo inventes.
+
+**Ejercicio.** Clasifica cada frase en S, T, A o R: (a) "Hice una lista para revisar los datos antes de analizarlos"; (b) "En el máster recibimos una base con fechas en tres formatos"; (c) "Desde entonces no volvimos a tener ese error"; (d) "Me tocaba entregar el análisis el viernes".
+
+**Solución.** (a) Acción. (b) Situación. (c) Resultado. (d) Tarea.
 
 ### Pasos de hoy
 - [ ] Haz una lista de 8 momentos reales de tu trabajo y tu máster.
@@ -9814,6 +18286,40 @@ Tu TFM en 30 segundos (ajústalo a lo que realmente hiciste):
 > "En mi trabajo de máster estudié la diversidad genética de poblaciones de cabras con marcadores microsatélite. La pregunta era qué tan distintas son esas poblaciones entre sí, algo útil para conservarlas. Analicé la variación dentro y entre grupos, y su estructura. Lo publiqué en GitHub con el código, para que se pueda repetir."
 
 Para el proyecto con Salazar, di siempre qué parte hiciste tú: *"Fue en pareja; yo me encargué de [...]"*.
+
+### Más a fondo
+#### Ficha de proyecto para memorizar
+| | Tu respuesta |
+|---|---|
+| Problema, en una frase | |
+| Datos: origen, filas, columnas | |
+| Mi parte exacta | |
+| Método y la alternativa que descarté | |
+| Resultado con su número | |
+| Lo que salió mal | |
+| Qué haría distinto | |
+
+Una página por proyecto. La repasas 10 minutos antes de cada entrevista.
+
+#### Una historia con conflicto
+Plana: *"Hice un modelo que clasifica cáncer con 95%"*. Con conflicto: *"El modelo daba 99%. Sospeché, y encontré que elegía los genes antes de separar los datos. Al corregirlo bajó a 95%, y aprendí a desconfiar de los números demasiado buenos."* Usa la segunda **solo si te pasó**.
+
+#### Tres niveles de profundidad, con señales
+Empieza siempre por 30 segundos y **detente**. Si preguntan "¿cómo lo hiciste?", pasas a 2 minutos. Si preguntan por un parámetro, a 10. El entrevistador elige la profundidad, no tú.
+
+#### Preguntas que van más a fondo
+- ¿Cómo sabes que el resultado es correcto?
+- ¿Qué pasaría con 100 veces más datos?
+- ¿Qué supuesto te preocupa más?
+- Si te doy una semana más, ¿qué haces primero?
+
+Contéstalas por escrito una vez para cada proyecto.
+
+### Errores comunes
+- **Empezar por las herramientas.** "Usé Python, pandas y…". Empieza por el problema.
+- **Atribuirte lo de tu compañero.** Lo descubren con una pregunta.
+- **Hablar 6 minutos sin pausa.** Pregunta: "¿Quiere que entre en el detalle técnico?"
+- **No recordar un número central.**
 
 ### Ejercicios
 
@@ -9875,6 +18381,37 @@ Quién eres, qué te hace distinto, qué buscas.
 ### Ejemplo
 > "Soy enfermero y tengo un máster en bioinformática. En estos años trabajando en hemodiálisis vi cuántas decisiones dependen de datos que nadie alcanza a revisar. Por eso aprendí a analizarlos: trabajo con Python, R y SQL, y tengo proyectos publicados de genómica y de análisis clínico. Lo que me hace distinto es que entiendo tanto el dato como lo que significa para el paciente. Busco un equipo donde pueda aportar eso y seguir creciendo."
 
+### Más a fondo
+#### Más analogías para tu perfil
+| Término | Explicación |
+|---|---|
+| Base de datos relacional | archivadores que se conectan por el número de cédula |
+| Regresión | la mejor línea que resume cómo una cosa cambia con otra |
+| Valor p | qué tan raro sería ver esto si no pasara nada |
+| Sobreajuste | memorizar el examen del año pasado |
+| Expresión diferencial | comparar qué recetas cocinan dos cocinas distintas |
+| Variante genética | una letra distinta en el manual de instrucciones |
+| API | un mesero: le pides algo y te lo trae, sin entrar a la cocina |
+| ETL | recoger, lavar y guardar en su lugar |
+| PCA | la mejor foto de un objeto con muchas caras |
+
+#### Regla de las tres capas
+1. **Para qué sirve** (una frase, sin términos). 2. **Cómo funciona** (una analogía). 3. **El nombre técnico** (si preguntan).
+
+La mayoría lo hace al revés y pierde a la persona en la primera frase.
+
+#### Leer a quien escucha
+Mira tus notas, sonríe sin preguntar o dice "ajá, ajá": baja un nivel. Pregunta detalles: sube uno. Ante la duda: *"¿Le cuento más de la parte técnica o del resultado?"*
+
+#### Tu ventaja, dicha en concreto
+No: *"Soy enfermero, pero estudié datos"*. Sí: *"Cuando veo un Kt/V de 0.4 sé que es un error de registro y no un paciente grave. Un analista sin experiencia clínica lo dejaría en el promedio."* Un ejemplo concreto convence más que diez adjetivos.
+
+### Errores comunes
+- **La palabra "pero" al presentarte.** "Soy enfermero, **pero**…" suena a disculpa. Usa "**y**".
+- **Traducir un término difícil con otro difícil.**
+- **Analogías que se alargan** más que la explicación.
+- **Hablar con condescendencia.** Claro no es infantil.
+
 ### Ejercicios
 
 **Ejercicio.** Explica "validación cruzada" a tu mamá.
@@ -9884,6 +18421,10 @@ Quién eres, qué te hace distinto, qué buscas.
 **Ejercicio.** "¿Por qué dejas la enfermería?" Responde sin que suene a escape.
 
 **Solución.** "No la dejo atrás: la llevo a otro lugar. Sigo trabajando por los pacientes, ahora desde los datos, donde una mejora puede ayudar a miles a la vez."
+
+**Ejercicio.** Aplica las tres capas a "pipeline en Nextflow".
+
+**Solución.** (1) "Hace que un análisis genético que tomaba días de trabajo manual se ejecute con una sola orden y siempre igual." (2) "Es como una línea de ensamblaje: cada estación hace un paso y pasa el resultado a la siguiente; si una falla, no hay que empezar de cero." (3) "Se hace con una herramienta llamada Nextflow."
 
 ### Pasos de hoy
 - [ ] Lista los 10 términos técnicos que más usas y ponle una analogía a cada uno.
@@ -9938,6 +18479,40 @@ Preguntas que **tú** puedes hacer al final. Elige 2 o 3:
 - ¿Con quién trabajaría más de cerca?
 - ¿Qué sigue en el proceso?
 
+### Más a fondo
+#### "Háblame de ti" en 4 frases
+Presente, pasado, prueba y futuro:
+> "Soy enfermero y bioinformático. Llevo varios años en hemodiálisis, donde aprendí a decidir con datos y bajo presión. En el último año construí [proyecto], que [resultado]. Busco un equipo donde pueda aplicar las dos cosas, y por eso me interesó [algo de ellos]."
+
+Entre 45 y 60 segundos. **No** es tu hoja de vida leída.
+
+#### Preguntas difíciles y qué hay detrás
+| Preguntan | Quieren saber | Responde |
+|---|---|---|
+| ¿Por qué no tienes experiencia en datos? | si te justificas | con lo que sí hiciste: proyectos publicados |
+| ¿Cuál es tu debilidad? | si te conoces | una real y qué haces con ella |
+| ¿Por qué esta empresa? | si investigaste | algo específico de ellos |
+| ¿Dónde te ves en 3 años? | si te vas a ir pronto | crecer en el área, sin prometer |
+| ¿Tienes otras ofertas? | qué tan rápido deben moverse | la verdad, sin detalles |
+
+#### La conversación del salario
+1. **Si preguntan primero**: devuelve la pregunta una vez. *"¿Qué rango tienen para el cargo?"*
+2. **Si insisten**: da tu rango. El punto más bajo debe ser un número que **sí** aceptarías.
+3. **Si ofrecen menos**: *"Me interesa mucho el cargo. ¿Hay margen para acercarnos a X? También me sirve revisarlo a los seis meses."*
+4. **Nunca** contestes en caliente: *"Gracias. ¿Puedo confirmarles mañana?"*
+
+#### Lo que no deberían preguntarte
+Embarazo, religión, política, estado civil. Puedes responder con calma: *"Eso no afecta mi trabajo en el cargo. ¿Hay algún requisito de horario que deba conocer?"*
+
+#### Los nervios se manejan, no se eliminan
+Antes: 4 respiraciones con la salida del aire más larga que la entrada. Durante: baja la velocidad en la primera respuesta, porque ahí se acelera todo el mundo. Una pausa de 3 segundos antes de contestar se ve como seguridad. Si la voz tiembla, dilo con naturalidad: *"Me hace ilusión este cargo, denme un segundo"*.
+
+### Errores comunes
+- **"No tengo preguntas".** Suena a falta de interés. Lleva tres.
+- **Preguntar por vacaciones en el primer minuto.**
+- **Hablar mal de tu trabajo actual.**
+- **Dar un número muy bajo por miedo.** Después cuesta subirlo.
+
 ### Pasos de hoy
 - [ ] Haz la entrevista completa con un compañero o familiar, grabada.
 - [ ] Pide: ¿qué respuesta convenció menos?, ¿dónde me extendí?
@@ -9990,6 +18565,38 @@ Después (24 palabras):
 > "Mi modelo acertaba casi el 99%. Me pareció demasiado bueno y lo revisé: elegía los genes antes de separar los datos. Lo corregí y lo documenté."
 
 Usa este relato solo si de verdad te pasó al auditar tu proyecto.
+
+### Más a fondo
+#### Editar como un cirujano
+| Quita | Ejemplo |
+|---|---|
+| Muletillas | "básicamente", "como que", "o sea" |
+| Dudas | "creo que tal vez podría ser" |
+| Rodeos | "lo que pasó fue que" |
+| Detalles que nadie preguntó | el nombre del archivo, la versión |
+| Repeticiones | decir el resultado dos veces |
+
+Transcribe tu grabación con la función de dictado de tu celular o de Word. Leer lo que dijiste es la forma más rápida de verlo.
+
+#### Reforzar el final
+Flojo: *"…y pues salió bien"*. Fuerte: *"El informe pasó de hacerse una vez al mes a estar disponible cada lunes. Desde entonces reviso los datos antes de analizarlos, siempre."* Resultado más hábito nuevo.
+
+#### Matriz de competencias
+| Historia | Presión | Error | Equipo | Iniciativa | Aprender | Comunicar |
+|---|---|---|---|---|---|---|
+| 1 | X | | X | | | |
+| 2 | | X | | | X | |
+| … | | | | | | |
+
+Cada columna debe tener al menos una X. Si una queda vacía, ahí te falta una historia.
+
+#### Dos versiones de cada una
+Larga (2 minutos) y corta (40 segundos). Muchas entrevistas por teléfono solo dan tiempo para la corta.
+
+### Errores comunes
+- **Pulir tanto que suena a guion.**
+- **Cambiar los hechos para que quede mejor.** Nunca.
+- **Dejar la historia sin fecha ni lugar.** "Una vez, en algún momento" no convence.
 
 ### Ejercicios
 
@@ -10054,6 +18661,37 @@ Correo de agradecimiento:
 >
 > Samuel Espitia
 
+### Más a fondo
+#### Preguntas de seguimiento que te sacan del guion
+*"¿Y si no hubiera funcionado?"*, *"¿Qué dijo la otra persona?"*, *"¿Por qué no pediste ayuda antes?"*, *"¿Qué harías hoy?"*. No se preparan de memoria: se responden porque la historia es **tuya**. Esa es la mejor razón para no inventar.
+
+#### Tres formas de ganar tiempo
+1. Repetir la pregunta: *"¿Una vez que no cumplí un plazo?"*. 2. Decirlo: *"Buena pregunta, déjeme pensar un momento"*. 3. Tomar agua.
+
+Cinco segundos de silencio se sienten eternos solo para ti.
+
+#### Si te quedas en blanco
+Usa la estructura como barandal: *"La situación era…"*. La primera palabra trae las demás.
+
+#### Semana previa a una entrevista
+| Día | Qué |
+|---|---|
+| -5 | leer la oferta y la empresa; elegir 3 historias |
+| -4 | repasar fichas de proyecto |
+| -3 | simulacro técnico de 45 minutos |
+| -2 | simulacro de comportamiento, con otra persona |
+| -1 | probar equipo, preparar ropa y preguntas; **dormir** |
+| 0 | repasar solo la ficha; respirar |
+
+#### Después: 10 minutos que valen oro
+Anota qué preguntaron, qué respondiste mal y qué no sabías. Ese archivo, después de 5 entrevistas, es tu mejor material de estudio: las preguntas **se repiten**.
+
+### Errores comunes
+- **Estudiar hasta las 2 a. m. el día anterior.**
+- **Estrenar micrófono o programa** ese día.
+- **Leer respuestas en la pantalla.** Los ojos te delatan.
+- **Analizar durante días una respuesta que no gustó.** Anota y sigue.
+
 ### Pasos de hoy
 - [ ] Saca 6 preguntas al azar y respóndelas en voz alta.
 - [ ] Pide a alguien que te interrumpa y te haga preguntas de seguimiento.
@@ -10071,6 +18709,82 @@ Correo de agradecimiento:
 
 - **¿Qué haces el mismo día después de una entrevista?**
   Enviar un correo corto de agradecimiento con un detalle concreto.
+
+
+## Examen de la semana 23
+
+1. ¿Qué parte de una historia STAR debe durar más?
+   - a) La tarea
+   - b) La acción
+   - c) El resultado
+   - d) La situación
+
+2. No tienes un porcentaje para tu resultado. ¿Qué haces?
+   - a) Invento uno razonable
+   - b) Quito el resultado
+   - c) Describo un cambio comprobable, como "el equipo lo sigue usando"
+   - d) Digo que no sé
+
+3. Te piden hablar de tu proyecto. ¿Cómo empiezas?
+   - a) Con la lista de herramientas
+   - b) Con 10 minutos de detalle
+   - c) Con el código en pantalla
+   - d) Con el problema, en 30 segundos, y espero la siguiente pregunta
+
+4. ¿Qué valoran más de un proyecto?
+   - a) Que todo saliera perfecto
+   - b) La cantidad de librerías
+   - c) El número de líneas
+   - d) Qué salió mal y cómo lo resolviste
+
+5. Hablas con recursos humanos. ¿Qué dices primero?
+   - a) Para qué sirve lo que hiciste
+   - b) El nombre del algoritmo
+   - c) La versión de Python
+   - d) La fórmula
+
+6. ¿Cuál presentación es mejor?
+   - a) "Solo soy enfermero, todavía aprendo"
+   - b) "Ya no soy enfermero"
+   - c) "Soy enfermero, pero estudié datos"
+   - d) "Soy enfermero y bioinformático"
+
+7. Te preguntan el salario y no conoces el rango. ¿Qué haces?
+   - a) Digo el más bajo posible
+   - b) Digo que me da igual
+   - c) Me niego a responder
+   - d) Pregunto qué rango manejan y, si insisten, doy el mío
+
+8. "¿Tienes preguntas para nosotros?"
+   - a) No, todo quedó claro
+   - b) ¿Ya me contrataron?
+   - c) Sí: ¿cómo se ve un buen trabajo a los 3 meses?
+   - d) ¿Cuándo salgo a vacaciones?
+
+9. ¿Qué historia **no** conviene para "un desacuerdo"?
+   - a) Una donde buscaron datos juntos
+   - b) Una donde hablas mal de tu jefe
+   - c) Una donde cambiaste de opinión
+   - d) Una que terminó en un punto medio
+
+10. Te quedas en blanco. ¿Qué ayuda más?
+   - a) Hablar sin parar
+   - b) Cambiar de tema
+   - c) Terminar la llamada
+   - d) Decir "déjeme pensar un momento" y volver a la estructura
+
+**Respuestas**
+
+- 1b: Quieren saber qué hiciste tú, paso a paso.
+- 2c: Un número inventado se cae con la siguiente pregunta.
+- 3d: El entrevistador elige la profundidad.
+- 4d: Es lo que distingue a quien lo hizo de quien lo copió.
+- 5a: Para qué, analogía y, si preguntan, el término técnico.
+- 6d: La "y" suma; el "pero" se disculpa.
+- 7d: El punto más bajo de tu rango debe ser uno que aceptarías.
+- 8c: Preguntar muestra interés y te ayuda a decidir.
+- 9b: Miran cómo trabajas con otros, no quién tenía razón.
+- 10d: Una pausa corta es normal.
 
 
 # Semana 24: Portafolio y marca personal final
@@ -10104,6 +18818,50 @@ Copia todo el texto del PDF y pégalo en el Bloc de notas. Si sale desordenado, 
 
 Encabezado para bioinformática:
 > *Bioinformático con formación en enfermería y experiencia en hemodiálisis. Análisis de NGS, genética de poblaciones y flujos reproducibles con Python, R, Nextflow y Docker.*
+
+### Más a fondo
+#### Fórmula de un punto del CV
+**Verbo + qué hiciste + con qué + resultado.**
+
+| Débil | Fuerte |
+|---|---|
+| Responsable de informes | Reduje a un clic un informe mensual que se armaba a mano, con Power Query |
+| Manejo de bases de datos | Escribí más de 50 consultas SQL para analizar 244 sesiones simuladas de diálisis |
+| Proyecto de RNA-seq | Construí un pipeline en Nextflow que procesa 6 muestras con un comando y versiones fijas |
+
+Verbos: *automaticé, diseñé, analicé, reduje, construí, integré, documenté, coordiné, capacité*. Evita *apoyé, participé, colaboré* si puedes decir algo más preciso.
+
+#### Orden de las secciones para tu caso
+1. Nombre, ciudad, teléfono, correo, LinkedIn y portafolio.
+2. Resumen de 3 líneas.
+3. **Habilidades**, en grupos: Lenguajes, Bioinformática, Visualización, Herramientas.
+4. **Proyectos** (3): son tu experiencia en datos. Van **antes** que la clínica si el cargo es técnico.
+5. Experiencia laboral.
+6. Educación y certificaciones.
+
+#### Qué no va
+Foto (salvo que la pidan), cédula, estado civil, dirección completa, referencias, "manejo de Office", "trabajo en equipo" suelto, y la palabra *Curriculum Vitae* de título.
+
+#### Adaptar en 10 minutos
+Copia la oferta. Subraya 8 palabras que se repiten. ¿Están en tu CV, **si son ciertas**? Reordena habilidades, cambia el resumen y el primer proyecto. Guarda como `Apellido_Cargo_Empresa.pdf`.
+
+#### ¿Qué tan bien coincide?
+```python
+import re
+oferta = "Analista de datos con SQL, Power BI y Python. Deseable: Excel avanzado, sector salud, DAX e indicadores."
+cv = "Enfermero y analista. SQL, Python, R. Tableros en Power BI con DAX. Experiencia en salud y hemodiálisis."
+claves = ["sql", "power bi", "python", "excel", "salud", "dax", "indicadores"]
+esta = lambda t, k: re.search(rf"\b{re.escape(k)}\b", t.lower())
+faltan = [k for k in claves if esta(oferta, k) and not esta(cv, k)]
+print("Coinciden", len(claves) - len(faltan), "de", len(claves), "| faltan:", faltan)
+```
+Si lo que falta lo sabes hacer, agrégalo. Si no, no lo pongas.
+
+### Errores comunes
+- **Dos columnas, iconos y barras** en un CV para portales de empleo. El programa lee mal.
+- **Un solo CV para todo.**
+- **Errores de ortografía.** Pide a otra persona que lo lea.
+- **Correo poco serio** o enlaces rotos.
 
 ### Pasos de hoy
 - [ ] Actualiza los 3 CV con proyectos y certificaciones **obtenidas**. Las otras, como "en preparación".
@@ -10154,6 +18912,38 @@ Titulares posibles:
 > Analista de Datos en Salud | SQL, Power BI, Python | Máster en Bioinformática
 
 Elige **uno** según lo que más quieras: LinkedIn no permite tener dos.
+
+### Más a fondo
+#### Cómo busca un reclutador
+Escribe cargo, habilidades y ciudad. LinkedIn ordena por coincidencias en el **titular**, los cargos y las aptitudes. Si buscan "analista de datos" y tu titular dice "Apasionado por la ciencia", no existes.
+
+#### "Acerca de", con plantilla
+> [Línea 1: qué haces y para quién.] [Línea 2: lo que te distingue, con un ejemplo.]
+>
+> En los últimos meses construí: · [proyecto 1, resultado] · [proyecto 2, resultado] · [proyecto 3, resultado]
+>
+> Trabajo con: SQL, Python, R, Power BI, Nextflow, Docker.
+>
+> Busco: [cargo], en [sector]. Me puedes escribir por aquí o ver mis proyectos en [enlace].
+
+Primera persona y frases cortas. Unas 150 palabras.
+
+#### Destacados
+Es la sección visual arriba del perfil. Tres elementos: tu portafolio, tu mejor repositorio y tu muestra de trabajo. Mucha gente la deja vacía.
+
+#### Recomendaciones: cómo pedirlas
+> Hola, [nombre]. Estoy buscando mi primer cargo en datos. ¿Me escribirías una recomendación corta? Me serviría que contaras cómo trabajamos en [situación concreta]. Si quieres, te envío un borrador para que lo ajustes.
+
+Ofrecer el borrador duplica las respuestas. Recomienda tú primero a la otra persona.
+
+#### 15 minutos por semana
+Lunes: 2 comentarios útiles en publicaciones de tu área. Miércoles: conectar con 3 personas, con nota. Viernes: algo que aprendiste, en 5 líneas. La constancia pesa más que una publicación viral.
+
+### Errores comunes
+- **Titular "En búsqueda de oportunidades".** Ocupa el espacio de tus palabras clave.
+- **Fechas distintas a las del CV.**
+- **Foto con otras personas** o muy lejos.
+- **50 aptitudes al azar.** Fija las 3 mejores.
 
 ### Pasos de hoy
 - [ ] Reescribe titular y las primeras 2 líneas de *Acerca de*.
@@ -10206,6 +18996,47 @@ git add index.html assets/
 git commit -m "actualizo proyectos"
 git push
 ```
+
+### Más a fondo
+#### Mira tu página como un desconocido
+Ábrela en el celular y cuenta 10 segundos. Escribe en un papel: quién es, qué hace, cómo le escribo. Si falta una de las tres, ese es el cambio de hoy.
+
+#### Una tarjeta, desarmada
+> **Alerta de Kt/V bajo**
+> Las sesiones con dosis baja se detectan tarde. Este prototipo las señala el mismo día.
+> *Detecta 82% en datos simulados.*
+> Código · Demostración
+> Python, FastAPI, Docker
+
+Problema, resultado, enlaces, herramientas. En ese orden.
+
+#### Peso de las imágenes
+```python
+from PIL import Image
+im = Image.open("captura.png").convert("RGB")
+im.thumbnail((1200, 1200))                 # nunca más ancha de lo que se muestra
+im.save("captura.webp", quality=80)
+```
+Una captura de 3 MB queda cerca de 120 KB. En un celular con datos es la diferencia entre 1 y 10 segundos.
+
+#### Revisar con una herramienta
+En Chrome: F12, pestaña **Lighthouse**, *Mobile*, *Analyze*. Busca más de 90 en Rendimiento y en Accesibilidad. Te dice exactamente qué corregir.
+
+#### Accesibilidad en 4 puntos
+Texto alternativo en imágenes (`alt`), contraste suficiente, botones de al menos 44 píxeles, y que se pueda recorrer con la tecla Tab. En salud lo valoran mucho.
+
+#### Enlaces rotos
+```bash
+curl -s https://tu-usuario.github.io | grep -oE 'href="https?://[^"]+"' | cut -d'"' -f2 | sort -u |
+while read u; do echo "$(curl -s -o /dev/null -w '%{http_code}' -L "$u") $u"; done
+```
+Todo lo que no sea 200 se revisa. (LinkedIn responde 999 a los programas: es normal, compruébalo a mano.)
+
+### Errores comunes
+- **Sección "En construcción".** Quítala hasta que exista.
+- **12 proyectos iguales de grandes.** Nadie sabe por dónde empezar.
+- **Texto gris claro sobre blanco.**
+- **Correo solo como imagen.** No se puede tocar.
 
 ### Pasos de hoy
 - [ ] Agrega los proyectos nuevos y retira el más débil.
@@ -10260,6 +19091,36 @@ Enfermero y bioinformático. Analizo datos de salud y genómica.
 Portafolio: https://samuelespitia2000.github.io
 ```
 
+### Más a fondo
+#### Orden para arreglar 6 repositorios en una tarde
+1. **Primera línea** de los 6 (15 minutos). 2. **Una imagen** en cada uno (45). 3. **Descripción y topics** (10). 4. **Borrar basura** (20). 5. **Probar las instrucciones** de los 2 mejores (30).
+
+El orden importa: lo primero da el 80% del efecto.
+
+#### Basura que no debe estar
+`.ipynb_checkpoints/`, `__pycache__/`, `.DS_Store`, `Untitled1.ipynb`, `venv/`, `*.RData`, archivos `copia_final2`. Para sacarlos sin borrarlos de tu equipo: `git rm -r --cached venv` y agrégalos al `.gitignore`.
+
+#### Insignias que sí informan
+```markdown
+![Pruebas](https://github.com/usuario/repo/actions/workflows/pruebas.yml/badge.svg)
+![Licencia](https://img.shields.io/badge/licencia-MIT-blue)
+```
+La primera dice "esto se prueba solo". Diez insignias de lenguajes no dicen nada.
+
+#### Notebooks que se pueden leer
+Ejecuta *Reiniciar y ejecutar todo* antes de subir. Quita celdas de prueba. Un título en cada sección y una conclusión después de cada gráfico. GitHub a veces no muestra notebooks pesados: agrega el enlace de nbviewer o de Colab.
+
+#### Encontrar lo que pesa
+```bash
+git rev-list --objects --all | git cat-file --batch-check='%(objectsize) %(rest)' | sort -rn | head
+```
+
+### Errores comunes
+- **Traducir a medias**: README en un idioma y código comentado en otro.
+- **Fijar un fork** sin cambios tuyos.
+- **Hacer 200 commits falsos** para llenar el calendario verde. Se nota.
+- **Hacer privado un repositorio enlazado en tu CV.** El enlace dará 404.
+
 ### Pasos de hoy
 - [ ] Pasa la lista por tus 6 repositorios principales.
 - [ ] Arregla primero los 2 más flojos.
@@ -10304,6 +19165,35 @@ Mensaje para pedir opinión:
 > 2. ¿Qué proyecto se entiende menos?
 >
 > [enlace] ¡Gracias!
+
+### Más a fondo
+#### Preguntas distintas para cada persona
+| A quién | Pregunta |
+|---|---|
+| Técnico | ¿Qué decisión no te convenció? ¿Me entrevistarías con esto? |
+| Recursos humanos | ¿Qué cargo crees que busco? ¿Qué te haría descartarme? |
+| Ajeno al tema | ¿Qué crees que hago? ¿Qué palabra no entendiste? |
+
+#### Dónde pedir a desconocidos
+Comunidades de datos y bioinformática en Discord, Slack o Telegram; grupos de exalumnos de tu máster; comentarios en LinkedIn de personas que publican sobre portafolios. Antes de pedir, comenta el trabajo de otros dos. Funciona mucho mejor.
+
+#### Ordenar las opiniones
+| Opinión | ¿Cuántos? | ¿Cambia algo importante? | Decisión |
+|---|---|---|---|
+| "No entendí qué cargo buscas" | 3 | sí | hoy |
+| "Usaría otro color" | 1 | no | no |
+| "El segundo proyecto no abre" | 1 | sí | hoy |
+
+Un error real se corrige aunque lo diga una sola persona. Un gusto, no.
+
+#### Agradecer con resultado
+Escríbele a cada quien qué cambiaste gracias a su comentario. Es raro, se recuerda, y es la mejor forma de que alguien te recomiende después.
+
+### Errores comunes
+- **Pedir "una revisión completa".** Pide 5 minutos y dos preguntas.
+- **Contestar cada crítica.**
+- **Cambiar todo por una sola opinión fuerte.**
+- **Esperar respuesta de todos.** Escribe a 5 para tener 3.
 
 ### Pasos de hoy
 - [ ] Envía el mensaje a 5 personas (responderán unas 3).
@@ -10352,6 +19242,38 @@ Formato del seguimiento:
 
 La columna **Próximo paso**, con fecha, es la que hace que no se pierda ninguna.
 
+### Más a fondo
+#### Ensayo general
+Elige una oferta real y aplica **con cronómetro**: leer (3 minutos), elegir CV (1), adaptar (6), formulario (4), registrar (1). Si pasa de 15, anota dónde se fue el tiempo: casi siempre es un dato que no tenías a mano.
+
+#### `respuestas.md`, con lo que de verdad preguntan
+- Presentación de 3 líneas y de 100 palabras.
+- ¿Por qué quieres este cargo? (con un espacio para algo de la empresa)
+- Describe un proyecto relevante.
+- Años de experiencia por herramienta: di la verdad, "1 año en proyectos propios".
+- Aspiración salarial, según tipo de contrato.
+- Disponibilidad para empezar.
+- Nivel de inglés.
+- Enlaces.
+
+#### Lista de verificación previa
+| | Sí |
+|---|---|
+| El PDF abre y se puede copiar su texto | |
+| El nombre del archivo lleva tu apellido y el cargo | |
+| Las 4 redes cuentan lo mismo | |
+| Todos los enlaces abren en incógnito | |
+| El buzón de voz y el correo suenan profesionales | |
+| Tengo 2 referencias avisadas | |
+
+#### Referencias
+Pide permiso **antes** y cuéntales a qué cargos aplicas. Una referencia sorprendida contesta mal, aunque te aprecie.
+
+### Errores comunes
+- **Esperar a que todo esté perfecto.** Con esto ya puedes empezar mañana.
+- **Guardar contraseñas en `respuestas.md`.**
+- **Aplicar sin registrar.** En dos semanas no sabrás a quién respondes.
+
 ### Pasos de hoy
 - [ ] Aplica los 3 cambios de ayer.
 - [ ] Revisa que CV, LinkedIn, portafolio y GitHub cuenten lo mismo.
@@ -10370,6 +19292,75 @@ La columna **Próximo paso**, con fecha, es la que hace que no se pierda ninguna
 
 - **¿Qué guardas en respuestas.md?**
   Las respuestas que siempre piden: presentación, salario, disponibilidad, inglés, enlaces.
+
+
+## Examen de la semana 24
+
+1. ¿Cuál punto de CV es mejor?
+   - a) Conocimientos de Nextflow
+   - b) Apasionado por los datos
+   - c) Construí un pipeline en Nextflow que procesa 6 muestras con un comando
+   - d) Responsable de análisis
+
+2. ¿Cómo compruebas si un programa lee bien tu CV?
+   - a) Lo abro en el celular
+   - b) Copio el texto del PDF y lo pego en el Bloc de notas
+   - c) Pregunto a la empresa
+   - d) Lo imprimo
+
+3. ¿Qué debe tener tu titular de LinkedIn?
+   - a) "En búsqueda de oportunidades"
+   - b) Una frase motivacional
+   - c) El cargo que buscas, habilidades y lo que te distingue
+   - d) Tu universidad
+
+4. ¿Cuántos proyectos conviene mostrar en el portafolio?
+   - a) Todos
+   - b) 15 o más
+   - c) De 4 a 6, con el mejor primero
+   - d) Uno
+
+5. ¿Qué va primero en la tarjeta de un proyecto?
+   - a) La lista de librerías
+   - b) La fecha
+   - c) El número de líneas
+   - d) El problema y el resultado
+
+6. Subiste `venv/` a GitHub. ¿Cómo lo sacas sin borrarlo de tu equipo?
+   - a) `rm -rf venv`
+   - b) No se puede
+   - c) Borrar el repositorio
+   - d) `git rm -r --cached venv` y agregarlo a .gitignore
+
+7. ¿Qué insignia aporta información?
+   - a) El contador de visitas
+   - b) Diez logos de lenguajes
+   - c) La de pruebas automáticas que pasan
+   - d) La fecha de hoy
+
+8. Una sola persona dice que un enlace no abre. ¿Qué haces?
+   - a) Le explico cómo abrirlo
+   - b) Lo ignoro
+   - c) Lo corrijo hoy
+   - d) Espero a que lo digan 2 más
+
+9. ¿Qué haces antes de poner a alguien como referencia?
+   - a) Avisarle después
+   - b) Escribir la referencia por esa persona
+   - c) Nada
+   - d) Pedirle permiso y contarle a qué cargos aplico
+
+**Respuestas**
+
+- 1c: Verbo, qué, con qué y resultado.
+- 2b: Si sale desordenado, así lo lee el filtro.
+- 3c: Los reclutadores buscan por palabras clave.
+- 4c: Los débiles restan.
+- 5d: Las herramientas van al final y pequeñas.
+- 6d: `--cached` lo quita solo del control de versiones.
+- 7c: Dice que el proyecto se prueba solo.
+- 8c: Un error real no es cuestión de gusto.
+- 9d: Una referencia preparada habla mucho mejor de ti.
 
 
 # Semana 25: Aplicación activa I
@@ -10405,6 +19396,31 @@ bioinformático OR bioinformática OR "genómica"
 "analista de información" AND (salud OR hospital)
 ```
 *Analista de información en salud* es un nombre muy usado en EPS y clínicas, y encaja perfecto con tu perfil.
+
+### Más a fondo
+#### Leer una oferta en 2 minutos
+1. **Funciones**: ¿qué haría un martes cualquiera? 2. **Indispensable**: ¿cumplo al menos 6 de 10? 3. **Descarte**: ciudad, horario, idioma, tarjeta profesional. 4. **Pistas**: qué herramienta aparece primero y cuál se repite.
+
+| Coincidencia | Qué haces |
+|---|---|
+| 80% o más | aplicación cuidada y mensaje |
+| 60 a 80% | aplicación normal |
+| menos de 60% | solo si te ilusiona mucho |
+
+#### Nombres de cargos que te sirven
+En salud: analista de información, analista de calidad del dato, profesional de epidemiología (analítica), gestor de datos clínicos, analista RIPS. En bioinformática: asistente de investigación, analista genómico, soporte de aplicaciones de laboratorio. En datos: analista junior, analista BI, analista de reportes, trainee.
+
+#### Tu semana de búsqueda
+Lunes y jueves en la mañana suelen salir más vacantes nuevas. Aplica en las primeras **48 horas**: después de 200 hojas de vida, pocos siguen leyendo.
+
+#### Protégete
+Una empresa real **nunca** cobra por contratarte, no pide la clave de tu banco ni hace la entrevista solo por WhatsApp. Busca el NIT en el RUES (`rues.org.co`) y compara el dominio del correo con la página oficial.
+
+### Errores comunes
+- **80 aplicaciones idénticas en una noche.**
+- **Descartarte tú mismo** antes de que lo haga la empresa.
+- **No guardar la oferta.** La borran y luego no sabes para qué te entrevistan. Guárdala en PDF.
+- **Mentir en los años de experiencia** del formulario.
 
 ### Pasos de hoy
 - [ ] Crea 4 alertas con esas búsquedas.
@@ -10448,11 +19464,43 @@ Un solo mensaje. Si no responde en una semana, uno más. Después, sigue adelant
 > Hace poco construí un tablero de indicadores de diálisis con datos simulados: [enlace].
 > ¿El equipo busca a alguien más enfocado en informes o en análisis? Gracias por tu tiempo.
 
+### Más a fondo
+#### Encontrar a la persona correcta
+En LinkedIn: página de la empresa, pestaña **Personas**, y busca "datos", "talento", "selección" o "bioinformática". Mejor alguien del **equipo** que el gerente general.
+
+#### Tres momentos para escribir
+| Cuándo | Qué dices |
+|---|---|
+| El mismo día que aplicas | "Apliqué hoy, y además…" |
+| Sin vacante abierta | "Sigo su trabajo en X; si abren algo…" |
+| Una semana después | un dato **nuevo**, no "¿vieron mi mensaje?" |
+
+#### La nota de conexión, 300 caracteres
+> Hola, [nombre]. Vi su charla sobre [tema]. Trabajo en hemodiálisis y analizo datos con R y SQL. Me gustaría seguir su trabajo.
+
+Sin pedir nada. El favor viene después, si hay conversación.
+
+#### Carta de presentación: cuándo sí
+Si la piden, si cambias de área (**tu caso**) o si es una institución de investigación. Media página: por qué ellos, qué aportas con una prueba, y por qué tu cambio de enfermería a datos **suma**. No repitas el CV.
+
+#### Prueba rápida de un mensaje
+Cambia el nombre de la empresa por el de su competencia. Si el mensaje sigue teniendo sentido, es genérico: reescríbelo.
+
+### Errores comunes
+- **Mensajes de 20 líneas.** Nadie los lee en el celular.
+- **Adular**: "su prestigiosa empresa líder".
+- **Escribir a 5 personas de la misma empresa** el mismo texto. Se lo cuentan.
+- **Adjuntar el CV sin que lo pidan** en el primer mensaje. Pon el enlace.
+
 ### Ejercicios
 
 **Ejercicio.** ¿Qué falla? *"Hola, vi la vacante y me interesa mucho. Soy muy responsable y aprendo rápido. Quedo atento."*
 
 **Solución.** Sirve para cualquier empresa: no dice qué te conecta con ellos, no da pruebas y no pregunta nada. "Responsable" lo dicen todos.
+
+**Ejercicio.** Mejora este mensaje de seguimiento: "Hola, ¿ya revisaron mi hoja de vida? Quedo atento."
+
+**Solución.** "Hola, [nombre]. Hace una semana apliqué a Analista de Datos. Desde entonces publiqué un tablero de indicadores de diálisis que se parece a lo que describe la vacante: [enlace]. ¿Siguen en revisión de candidatos?" Trae algo nuevo y una pregunta fácil.
 
 ### Pasos de hoy
 - [ ] Aplica a 3 a 5 vacantes.
@@ -10495,6 +19543,37 @@ Pedir más tiempo:
 
 > Hola, [nombre]. Gracias por la prueba, ya la revisé y me interesa. Esta semana tengo turnos en la clínica y quiero entregarla bien. ¿Sería posible enviarla el [fecha concreta] en vez del [fecha original]?
 
+### Más a fondo
+#### Investigar una empresa: qué buscar y dónde
+| Busca | Dónde |
+|---|---|
+| Qué hace y para quién | su página, "Quiénes somos" |
+| Tamaño y años | LinkedIn, RUES |
+| Herramientas | sus otras vacantes |
+| Cómo es trabajar ahí | Glassdoor, Computrabajo, un empleado actual |
+| Noticias | buscador, últimos 6 meses |
+| En salud | habilitación en REPS, acreditación, Supersalud |
+
+Llega con **una** observación propia: *"Vi que abrieron una sede en Sincelejo; imagino que integrar los datos de las dos es un reto"*.
+
+#### Contestar a un reclutador
+Mismo día, corto y con opciones: *"Gracias por escribir. Sí me interesa. Puedo martes de 2 a 5 o jueves en la mañana. ¿Me compartes el rango salarial y si es presencial?"* Preguntar esas dos cosas temprano le ahorra tiempo a todos.
+
+#### Aspiración salarial por escrito
+1. Si el campo lo permite: "A convenir, según el paquete total". 2. Si exige un número, pon tu **meta**, no tu mínimo. 3. Aclara el tipo de contrato si hay espacio.
+
+#### Una prueba técnica llega en mal momento
+Contesta el mismo día y propón una fecha **exacta**. Pregunta: ¿cuánto tiempo esperan que le dedique?, ¿puedo usar cualquier herramienta?, ¿cómo prefieren recibirla? Tres preguntas muestran orden.
+
+#### Pruebas que huelen mal
+Te piden resolver un problema **real** de la empresa, con sus datos y muchas horas. Propón una versión reducida: *"Puedo desarrollar el enfoque y una parte en 3 horas"*. Si se molestan, ya aprendiste algo de ellos.
+
+### Errores comunes
+- **Contestar a los 4 días.**
+- **Aceptar una entrevista en medio de tu turno.** Propón otra hora.
+- **Entregar la prueba sin explicación.** Media página de contexto.
+- **Decir que usaste una herramienta que no usaste.**
+
 ### Pasos de hoy
 - [ ] Aplica a 3 a 5 vacantes.
 - [ ] Responde todo lo pendiente.
@@ -10530,6 +19609,35 @@ Por cada requisito de la oferta: tu prueba y tu historia. Si un requisito no tie
 | Power BI | tablero de salud | prueba de los 30 segundos |
 | Comunicación con áreas | coordinación en la clínica | turno difícil |
 | SAP | *no lo tengo* | "No lo he usado; aprendí Power BI en X semanas" |
+
+### Más a fondo
+#### Del texto de la oferta a las preguntas que te harán
+| La oferta dice | Te preguntarán | Prepara |
+|---|---|---|
+| "consultas complejas en SQL" | un ejercicio con ventanas o CTE | semanas 2 y 22 |
+| "tableros en Power BI" | diferencia entre medida y columna | semana 5 |
+| "automatización de reportes" | cómo lo harías | Power Query, Python, programación de tareas |
+| "manejo de grandes volúmenes" | qué haces si no cabe en memoria | semana 22 |
+| "trabajo con áreas no técnicas" | una historia | explicar sin tecnicismos |
+
+Escribe las 10 preguntas más probables y contesta cada una en 3 líneas. Suelen salir 6.
+
+#### Tus tres preguntas, por tema
+**Trabajo**: ¿qué quisieran tener resuelto en 3 meses? **Datos**: ¿de dónde vienen y quién los mantiene? **Equipo**: ¿cómo se reparte el trabajo?
+
+Las respuestas también te sirven a ti. Si nadie sabe qué haría la persona contratada, es una señal.
+
+#### El día
+Entra 5 minutos antes. Ten a la vista: la oferta, tu tabla, agua, papel. Teléfono del entrevistador por si falla internet: *"Se me cayó la conexión, vuelvo en 2 minutos"* no te descuenta nada.
+
+#### Si es presencial
+Llega 10 minutos antes y no 30. Lleva 2 copias del CV. Saluda igual de bien al vigilante y a la recepcionista: a veces les preguntan.
+
+### Errores comunes
+- **Preparar respuestas y no preguntas.**
+- **Leer la oferta por última vez una semana antes.**
+- **Llegar sin saber con quién hablas.**
+- **Prometer algo que no puedes cumplir** (horario, viajes).
 
 ### Pasos de hoy
 - [ ] Llena la tabla para tu entrevista más próxima. Si no tienes ninguna, usa la vacante que más te guste.
@@ -10568,6 +19676,40 @@ Busca grupos de bioinformática y de R o Python en Colombia y Latinoamérica: la
 
 ### Ejemplo
 > Hola, [nombre]. Vi que pasaste de [área] a bioinformática en [empresa]. Yo soy enfermero y estoy haciendo ese mismo cambio. ¿Te puedo hacer 3 preguntas en 15 minutos, o por aquí si te queda más fácil? Me ayudaría mucho tu experiencia.
+
+### Más a fondo
+#### Mapa de tu red en 15 minutos
+| Grupo | Personas |
+|---|---|
+| Compañeros y profesores del máster | |
+| Colegas de clínicas y hospitales | |
+| Proveedores de equipos y laboratorios | |
+| Amigos en empresas con equipo de datos | |
+| Personas que comentaron tus publicaciones | |
+
+Escribe 3 nombres por fila. Ya tienes 15 mensajes para un mes.
+
+#### Entrevista informativa: 4 preguntas buenas
+1. ¿Cómo es una semana normal en tu trabajo? 2. ¿Qué aprendiste que no enseñan? 3. Con mi perfil, ¿qué harías en los próximos 3 meses? 4. **¿Con quién más me recomiendas hablar?** La última es la que hace crecer tu red.
+
+Respeta los 15 minutos. Envía un agradecimiento con algo concreto que vas a aplicar, y a los dos meses cuéntale qué pasó.
+
+#### Dar antes de pedir
+Corrige un error en la documentación de un proyecto, responde una duda en un foro, comparte un resumen de una charla, traduce algo útil. En comunidades pequeñas, como la bioinformática en Colombia, te empiezan a reconocer en semanas.
+
+#### Pedir un referido, sin incomodar
+> Vi que en tu empresa abrieron [cargo]. Creo que encajo por [dos razones]. ¿Te sentirías cómodo refiriéndome, o prefieres que aplique directo? Cualquiera de las dos está bien.
+
+La última frase le deja una salida, y por eso la gente ayuda más.
+
+#### Seguimiento de aplicaciones sin respuesta
+A los 7 u 8 días hábiles, un mensaje. A las 3 semanas, márcala como cerrada y sigue. No es personal: muchas empresas no contestan a nadie.
+
+### Errores comunes
+- **Aparecer solo cuando necesitas algo.**
+- **"¿Me puedes conseguir trabajo?"**
+- **No agradecer.**
+- **Conectar con 100 desconocidos en un día.** LinkedIn te puede limitar la cuenta.
 
 ### Pasos de hoy
 - [ ] Escribe a 5 personas de tu red.
@@ -10618,6 +19760,47 @@ print(r.sort_values("tasa_%", ascending=False))
 ```
 Los datos son un ejemplo: pon los de tu seguimiento.
 
+### Más a fondo
+#### Tu embudo con intervalo: no te engañes con pocos datos
+```python
+from math import sqrt
+def wilson(x, n, z=1.96):
+    p = x / n; d = 1 + z*z/n; c = p + z*z/(2*n); m = z * sqrt(p*(1-p)/n + z*z/(4*n*n))
+    return (c - m) / d, (c + m) / d
+for canal, x, n in [("LinkedIn", 2, 12), ("Elempleo", 1, 6), ("Referido", 2, 3)]:
+    a, b = wilson(x, n); print(f"{canal:9} {x}/{n} = {x/n:4.0%}   podría estar entre {a:.0%} y {b:.0%}")
+```
+Con 12 aplicaciones, 17% puede ser en realidad 5% o 45%. **No saques conclusiones** por canal hasta tener unas 30. Eres analista: aplícate tus propias reglas.
+
+#### Referencias para comparar
+Son aproximadas y cambian mucho por sector: de 100 aplicaciones por portales, entre 5 y 15 respuestas; de 10 referidos, entre 3 y 5. Si estás muy por debajo con más de 30 aplicaciones, cambia **una** cosa: palabras clave, tipo de cargo o el primer tercio del CV.
+
+#### ¿Un requisito te frena siempre?
+Anota en el seguimiento qué requisito no cumplías en cada oferta. Si uno aparece en 6 de 10, ese es tu próximo tema de estudio. Si es inglés, decide con datos y no por culpa.
+
+#### Descansar también está en el plan
+Horario fijo, un día sin mirar portales, y celebra lo que **tú** controlas. Si llevas dos semanas durmiendo mal o sin ganas de nada, habla con alguien de confianza o con un profesional: buscar trabajo desgasta de verdad.
+
+### Errores comunes
+- **Cambiar el CV cada 3 días.** Nunca sabrás qué funcionó.
+- **Medir respuestas y no acciones.**
+- **Compararte con lo que otros publican en LinkedIn.**
+- **Parar todo cuando un proceso va bien.**
+
+### Ejercicios
+
+**Ejercicio.** Escribe `embudo(d)`: recibe un diccionario ordenado de etapas con su conteo y devuelve una lista de `(etapa, porcentaje respecto a la etapa anterior)`, con enteros. La primera va con 100. Si la anterior es 0, pon 0.
+
+**Solución.** 
+```python
+def embudo(d):
+    r, previo = [], None
+    for etapa, n in d.items():
+        r.append((etapa, 100 if previo is None else round(100 * n / previo) if previo else 0))
+        previo = n
+    return r
+```
+
 ### Pasos de hoy
 - [ ] Calcula tu embudo con tus datos reales.
 - [ ] Ubícate en la tabla y elige **un** cambio para la próxima semana.
@@ -10635,6 +19818,82 @@ Los datos son un ejemplo: pon los de tu seguimiento.
 
 - **¿Qué mides en la búsqueda para no desgastarte?**
   Lo que controlas: aplicaciones y mensajes enviados.
+
+
+## Examen de la semana 25
+
+1. Cumples 7 de 10 requisitos, incluidos los indispensables. ¿Qué haces?
+   - a) Aplico diciendo que cumplo los 10
+   - b) Espero a que la publiquen de nuevo
+   - c) No aplico hasta tener los 10
+   - d) Aplico, con el CV adaptado
+
+2. Te piden 80.000 pesos para "iniciar el proceso". ¿Qué es?
+   - a) Un curso obligatorio
+   - b) Una estafa
+   - c) Un examen médico
+   - d) Algo normal
+
+3. ¿Cómo sabes si un mensaje es genérico?
+   - a) Si es corto
+   - b) Si no lleva adjunto
+   - c) Si tiene un enlace
+   - d) Si cambio el nombre de la empresa y sigue teniendo sentido
+
+4. ¿Cuándo vale más la pena una carta de presentación?
+   - a) Siempre, con el mismo texto
+   - b) Cuando cambias de área y necesitas explicar por qué suma
+   - c) Solo en empresas grandes
+   - d) Nunca
+
+5. Una prueba técnica llega en tu semana más pesada. ¿Qué haces?
+   - a) Pido que la quiten
+   - b) No contesto
+   - c) La entrego tarde y me disculpo
+   - d) Respondo el mismo día y propongo una fecha exacta
+
+6. El formulario exige un número de aspiración salarial. ¿Cuál pones?
+   - a) Mi mínimo
+   - b) Cero
+   - c) Mi meta
+   - d) El doble de mi meta
+
+7. La oferta pide "automatización de reportes". ¿Qué preparas?
+   - a) Nada
+   - b) Un ejemplo propio y cómo lo haría allí
+   - c) Una disculpa
+   - d) Una definición de automatización
+
+8. ¿Cuál es la mejor última pregunta en una entrevista informativa?
+   - a) "¿Me contratas?"
+   - b) "¿Me das tu puesto?"
+   - c) "¿Cuánto ganas?"
+   - d) "¿Con quién más me recomiendas hablar?"
+
+9. ¿Qué funciona mejor para abrir una conversación?
+   - a) Enviar el CV sin contexto
+   - b) Escribir "hola" y esperar
+   - c) Pedir trabajo
+   - d) Pedir un consejo concreto
+
+10. Llevas 8 aplicaciones y 0 respuestas. ¿Qué concluyes?
+   - a) Que no hay trabajo
+   - b) Todavía nada: son muy pocos datos
+   - c) Que mi CV no sirve
+   - d) Que debo cambiar de carrera
+
+**Respuestas**
+
+- 1d: Las ofertas describen a la persona ideal.
+- 2b: Una empresa real nunca cobra por contratarte.
+- 3d: Debe tener algo que solo aplique a ellos.
+- 4b: Es tu caso: cuenta por qué la clínica te hace mejor analista.
+- 5d: El orden al responder también se evalúa.
+- 6c: Desde el mínimo ya no puedes bajar, y casi nunca suben.
+- 7b: Cada requisito: una prueba y una historia.
+- 8d: Cada conversación te lleva a otra.
+- 9d: Dar consejo es fácil; dar trabajo, no.
+- 10b: Con menos de 20 o 30 no se distingue la mala suerte de un problema.
 
 
 # Semana 26: Aplicación activa II y cierre del plan
@@ -10661,6 +19920,39 @@ Una propuesta interna, dirigida a tu empresa actual:
 > "En el servicio registramos [indicador], pero lo revisamos una vez al mes. Puedo construir un tablero que lo muestre a diario, con datos anonimizados y la autorización correspondiente. ¿Puedo presentarles un prototipo con datos simulados?"
 
 Tu primer trabajo de datos puede estar donde ya trabajas.
+
+### Más a fondo
+#### Qué pesa cada certificación
+| Certificación | Ofertas donde ayuda | Qué agregar para que valga |
+|---|---|---|
+| PL-300 | analista BI, analista de información, reportes | un tablero publicado |
+| AWS Cloud Practitioner | datos en la nube, soporte | un proyecto en S3 o Lambda |
+| SnowPro, Databricks | ingeniería de datos | cuando ya trabajes en eso |
+
+Certificación **y** proyecto valen; sola, abre la puerta y nada más.
+
+#### Buscar con filtro
+```
+("Power BI" OR "PL-300") AND (salud OR EPS OR clínica)
+(AWS OR nube) AND "analista de datos" AND (junior OR trainee)
+```
+Guarda cada búsqueda como alerta. Agrega una sin ciudad y con el filtro *Remoto*.
+
+#### Frase para el mensaje
+*"Soy PL-300 y trabajo en salud: puedo construir el modelo **y** saber si el indicador tiene sentido clínico."* La certificación entra en 5 palabras; el resto es lo que te distingue.
+
+#### Propuesta interna, bien hecha
+1. Un problema que le duela a **tu jefe**, no a ti. 2. Prototipo con datos simulados, en una página. 3. Pide 15 minutos. 4. Ofrece una prueba de un mes en una sola área. 5. Antes de tocar un dato real: autorización por escrito, y área jurídica y de sistemas enteradas.
+
+Aunque digan que no, tienes un proyecto y una gran historia.
+
+#### Trabajo remoto en la región
+Empresas de España, México, Chile o Argentina contratan en español. Pregunta siempre: tipo de contrato, moneda, quién paga impuestos y seguridad social, y diferencia de horario.
+
+### Errores comunes
+- **Decir que tienes una certificación vencida o en curso** como si fuera vigente.
+- **Coleccionar certificados** para no aplicar.
+- **Usar datos de tu trabajo en la propuesta** sin permiso.
 
 ### Pasos de hoy
 - [ ] Aplica a 3 a 5 vacantes, priorizando las que mencionan tus fortalezas.
@@ -10710,6 +20002,43 @@ for x in (4_000_000, 5_000_000):
 ```
 No incluye retención en la fuente ni el fondo de solidaridad.
 
+### Más a fondo
+#### Cinco días antes de una entrevista técnica
+| Día | 2 horas en |
+|---|---|
+| 1 | la herramienta que más pide la oferta |
+| 2 | 6 problemas de SQL con cronómetro |
+| 3 | el proyecto más parecido: ficha y preguntas difíciles |
+| 4 | simulacro grabado |
+| 5 | preguntas tuyas, logística, descanso |
+
+#### Tus tres números
+**Mínimo**: por debajo no aceptas (gastos + ahorro + lo que ganas hoy). **Meta**: lo que consideras justo. **Ideal**: lo que pides primero. Escríbelos **antes** de la llamada; en caliente se decide mal.
+
+#### Comparar ofertas completas
+| | A | B |
+|---|---|---|
+| Neto mensual | | |
+| Prestaciones al año | | |
+| Transporte y comida | | |
+| Horas reales por semana | | |
+| Remoto | | |
+| Qué aprendo | | |
+
+Divide lo que recibes al mes entre las horas reales, incluido el transporte. A veces la oferta "menor" gana. Para tu primer cargo, **qué aprendo** puede pesar tanto como el dinero.
+
+#### Contraoferta con respeto
+*"Muchas gracias, me alegra mucho. Por las responsabilidades y lo que vi en cargos similares, esperaba algo cercano a X. ¿Hay posibilidad?"* Y **silencio**. Pocas ofertas se retiran por preguntar bien una vez. Si no se puede, pide otra cosa: revisión a los 6 meses, días remotos, un curso.
+
+#### Antes de renunciar
+Contrato **firmado** en la mano, con salario, cargo, fecha y tipo. No una llamada, no un WhatsApp. Después avisa con el plazo que diga tu contrato, por escrito, y deja todo en orden.
+
+### Errores comunes
+- **Aceptar en la misma llamada.** Pide el día siguiente.
+- **Decir "lo que ustedes consideren".**
+- **Comparar un salario laboral con unos honorarios** como si fueran iguales.
+- **Renunciar con una promesa.**
+
 ### Pasos de hoy
 - [ ] Escribe tus tres números: mínimo, meta e ideal.
 - [ ] Prepara tus entrevistas activas con la tabla del día 25.4.
@@ -10748,6 +20077,33 @@ Pocos contestan, pero quien lo hace te da oro. Y algunos llaman meses después.
 ### Ejemplo
 > Hola, [nombre]. Gracias por avisarme y por el tiempo que me dedicaron. Me gustaría seguir creciendo: ¿hay un punto concreto que me recomiendes reforzar para un cargo así? Me encantaría que me tengan en cuenta más adelante. Un saludo.
 
+### Más a fondo
+#### Varios procesos sin confundirte
+Una carpeta por empresa con: la oferta en PDF, el CV que enviaste, notas de cada conversación y nombres. Antes de cada llamada, léela 3 minutos. Confundir dos empresas en una entrevista es difícil de arreglar.
+
+| Empresa | Etapa | Última acción | Próxima | Interés (1 a 5) |
+|---|---|---|---|---|
+
+#### Cuando dos coinciden
+Te ofrecen en A y prefieres B, que va lento. A B: *"Tengo una oferta con respuesta para el viernes, y ustedes son mi primera opción. ¿Es posible conocer su decisión antes?"* A A: *"Gracias. ¿Puedo responder el viernes?"*. Solo si es **verdad**: inventar ofertas se descubre.
+
+#### Rechazo por falta de experiencia
+> Lo entiendo, gracias por la claridad. Si en algún momento abren un cargo junior o un proyecto por horas, me gustaría que me tengan en cuenta. ¿Qué habilidad cree que debería fortalecer primero?
+
+Dejas dos puertas abiertas: un cargo menor y una respuesta útil.
+
+#### No pongas todo en una sola
+La regla: hasta tener el contrato firmado, sigues aplicando. Cuando uno va muy bien, la gente se detiene; si se cae, empieza de cero y sin ánimo.
+
+#### Cerrar bien lo que no aceptas
+Avisa a los demás procesos apenas firmes. Una frase amable hoy es un contacto dentro de dos años. En Colombia, el sector de datos en salud es pequeño.
+
+### Errores comunes
+- **Desaparecer de un proceso.**
+- **Enviar el correo a la empresa equivocada.** Escribe el destinatario al final.
+- **Pedir opinión con tono de reclamo.**
+- **Esperar sin aplicar.**
+
 ### Pasos de hoy
 - [ ] Revisa el seguimiento y envía lo que esté pendiente.
 - [ ] Responde a los rechazos con el mensaje.
@@ -10785,6 +20141,41 @@ Hoy conviertes las opiniones recibidas en acciones.
 | "Faltó profundidad en SQL" | Real | Repetir semanas 2 y 22 | Lun a mié |
 | "No quedó claro tu rol en el proyecto" | Presentación | Rehacer historia STAR | Hoy |
 | "Buscábamos 3 años de experiencia" | No depende | Apuntar a junior y trainee | Siempre |
+
+### Más a fondo
+#### Encontrar el patrón
+Escribe cada comentario y cada rechazo en una fila, y agrega una columna **tema**. Cuenta. Con 5 procesos ya se ve algo:
+
+```python
+import pandas as pd
+d = pd.DataFrame({"etapa": ["CV", "CV", "técnica", "RRHH", "técnica", "CV", "técnica"],
+                  "tema": ["experiencia", "inglés", "SQL", "salario", "SQL", "experiencia", "estadística"]})
+print(pd.crosstab(d.tema, d.etapa, margins=True))
+```
+Dos fallas en SQL en la etapa técnica: es un hueco **real**, y tienes las semanas 2 y 22 para cerrarlo.
+
+#### ¿Cuánto toma cerrar un hueco?
+| Hueco | Tiempo honesto |
+|---|---|
+| No supe contar mi proyecto | 1 tarde |
+| Me trabé con ventanas en SQL | 1 a 2 semanas |
+| No conozco dbt o Airflow | 2 a 3 semanas para lo básico |
+| Estadística débil | 1 mes |
+| Inglés conversacional | 6 a 12 meses |
+| 3 años de experiencia | cambia de tipo de oferta |
+
+Si toma una tarde, hazlo hoy. Si toma meses, sigue aplicando **mientras**.
+
+#### Refuerzo dirigido con esta página
+1. En **Tu dominio**, busca la semana del tema. 2. Repite sus ejercicios **sin mirar**. 3. Haz el examen otra vez: debe pasar de 80%. 4. Responde en voz alta la pregunta que fallaste. Son 3 o 4 días bien usados.
+
+#### Cambiar a qué apuntas
+Con más de 40 aplicaciones, CV revisado por otros y pocas entrevistas, el problema suele ser el **tipo de cargo**. Baja un nivel (de analista a auxiliar o trainee) o acércate a lo tuyo (del sector comercial al de salud).
+
+### Errores comunes
+- **Estudiar todo otra vez** porque una entrevista salió mal.
+- **Tomar un "no" como opinión sobre ti.**
+- **Ignorar un comentario que se repite** porque no te gusta.
 
 ### Pasos de hoy
 - [ ] Llena la tabla con todo lo que te han dicho.
@@ -10827,6 +20218,38 @@ Conseguir el primer trabajo puede tardar **meses**. Necesitas un ritmo que aguan
 - Gestión de datos de ensayos clínicos.
 
 El primer cargo no tiene que ser el ideal: tiene que **acercarte**.
+
+### Más a fondo
+#### Convocatorias y proyectos con financiación
+- **Minciencias**: jóvenes investigadores e innovadores; revisa el calendario cada año.
+- **Universidades**: contratación por proyecto; búscalas en sus páginas de talento humano.
+- **Instituto Nacional de Salud** y secretarías de salud: contratos de prestación de servicios para análisis y vigilancia.
+- **Regalías** (ciencia y tecnología): proyectos regionales que necesitan analistas.
+- **SECOP II** (`colombiacompra.gov.co`): ahí se publican los contratos del Estado. Busca "análisis de datos" y "bioinformática".
+
+Suelen pedir **CvLAC** actualizado. Complétalo ahora: toma una tarde y lo exigen con pocos días de aviso.
+
+#### Cargos vecinos y qué enseñan
+| Cargo | Qué ganas |
+|---|---|
+| Analista de información en salud | SQL diario e indicadores reales |
+| Gestor de datos de ensayos clínicos | calidad de datos, normas internacionales |
+| Soporte de historia clínica electrónica | cómo se guardan los datos en salud |
+| Asistente de investigación | publicaciones y R |
+| Auditoría de cuentas médicas con analítica | conocimiento del negocio |
+
+A los 12 o 18 meses, cualquiera de ellos te deja listo para el cargo que quieres.
+
+#### Mantener lo aprendido sin calendario
+10 minutos diarios de tarjetas en esta página, un ejercicio de SQL cada dos días, y un examen mensual al mes. Son menos de 3 horas a la semana y evita que en tres meses estés de vuelta al inicio.
+
+#### Señales de desgaste
+Aplicas sin leer, te irritan los correos, dejas de dormir. Para 3 días completos. Volver con ganas rinde más que 3 semanas a medias.
+
+### Errores comunes
+- **Esperar el cargo perfecto** 8 meses.
+- **Aceptar algo sin ninguna relación** con datos "por mientras" y sin plan de salida.
+- **Dejar el portafolio quieto.** Una mejora al mes basta.
 
 ### Pasos de hoy
 - [ ] Adapta la rutina a tus turnos y ponla en el calendario.
@@ -10875,6 +20298,42 @@ Metas que sirven: concretas, con fecha y bajo tu control.
 | Saber más de genómica | Publicar un pipeline de variantes antes del 30 de abril |
 | Conseguir trabajo | 5 aplicaciones y 3 mensajes cada semana |
 
+### Más a fondo
+#### Compara con la semana 1
+| | Semana 1 | Hoy |
+|---|---|---|
+| SQL: ¿ventanas y CTE sin mirar? | | |
+| ¿Puedo explicar un valor p? | | |
+| ¿Tengo un tablero publicado? | | |
+| ¿Puedo repetir un análisis con un comando? | | |
+| Proyectos que puedo defender | | |
+| Entrevistas simuladas | | |
+
+Haz el **examen del mes 6** y revisa **Tu dominio**. Guarda una captura: es tu evidencia.
+
+#### Metas a 6 y 12 meses
+**6 meses**: estar en un cargo con datos, o tener 100 aplicaciones, 20 conversaciones y un proyecto nuevo. **12 meses**: ser quien responde preguntas en tu equipo, o tener una publicación o un aporte a un proyecto abierto. Escríbelas con fecha y ponlas donde las veas.
+
+#### Después del primer empleo: los primeros 90 días
+1. **Días 1 a 30**: escucha. Haz una lista de tablas, personas y siglas. 2. **31 a 60**: entrega algo pequeño y útil. 3. **61 a 90**: propón una mejora.
+
+Anota cada logro con su número: será tu próximo CV.
+
+#### Qué sigue, según tu foco
+| Foco | Primeros tres temas |
+|---|---|
+| Bioinformática | célula única (Scanpy o Seurat), llamado de variantes (GATK), estadística bayesiana |
+| Datos | dbt, Airflow, pruebas de calidad de datos |
+| Nube | AWS Data Engineer Associate, Terraform básico |
+
+#### Cierra bien
+Exporta tu progreso en *Ajustes*, descarga la guía en PDF, y escribe a las personas que te ayudaron. Sostuviste 156 sesiones trabajando. Eso, por sí solo, ya dice cómo eres para un equipo.
+
+### Errores comunes
+- **Empezar otro plan mañana.** Descansa una semana.
+- **Tres focos a la vez.**
+- **Olvidar repasar.** Lo que no se usa se va.
+
 ### Pasos de hoy
 - [ ] Escribe tu balance en una página.
 - [ ] Define tu foco y 2 metas con fecha.
@@ -10893,3 +20352,79 @@ Metas que sirven: concretas, con fecha y bajo tu control.
 
 - **¿Cuántos focos eliges después del plan?**
   Uno.
+
+
+## Examen de la semana 26
+
+1. ¿Qué hace que una certificación pese en una entrevista?
+   - a) Un proyecto propio que muestre lo mismo en la práctica
+   - b) El puntaje exacto
+   - c) Tener muchas más
+   - d) La fecha
+
+2. Quieres proponer un tablero en tu empresa actual. ¿Con qué datos haces el prototipo?
+   - a) Con los reales, sin avisar
+   - b) Con datos de otra empresa
+   - c) Con los de un paciente
+   - d) Con datos simulados
+
+3. Te ofrecen el cargo por teléfono. ¿Qué respondes?
+   - a) Acepto de inmediato
+   - b) Digo que no
+   - c) Pido el doble
+   - d) Agradezco y pido hasta mañana para confirmar
+
+4. Mismo valor mensual: contrato laboral o prestación de servicios. ¿Cuál deja más?
+   - a) La prestación de servicios
+   - b) Depende del mes
+   - c) El laboral, por las prestaciones y los aportes
+   - d) Son iguales
+
+5. ¿Cuándo renuncias a tu trabajo actual?
+   - a) Cuando me dicen que gusté
+   - b) Al recibir un mensaje de WhatsApp
+   - c) Cuando tengo el contrato nuevo firmado
+   - d) Después de la segunda entrevista
+
+6. Un proceso va muy bien. ¿Qué haces con los demás?
+   - a) Los cancelo todos
+   - b) Sigo aplicando hasta firmar
+   - c) Les digo que ya tengo trabajo
+   - d) Dejo de contestar
+
+7. Fallaste ventanas de SQL en dos procesos. ¿Qué es?
+   - a) Mala suerte
+   - b) Algo que no depende de mí
+   - c) Un problema de presentación
+   - d) Un hueco real: se estudia una o dos semanas
+
+8. "Buscábamos 3 años de experiencia". ¿Qué cambias?
+   - a) Digo que tengo 3 años
+   - b) Hago otra certificación
+   - c) El tipo de oferta: junior, trainee o auxiliar
+   - d) Dejo de aplicar
+
+9. ¿Qué documento conviene tener listo para convocatorias de investigación en Colombia?
+   - a) Una carta de renuncia
+   - b) La libreta militar traducida
+   - c) El CvLAC
+   - d) El pasaporte
+
+10. ¿Cuál es una buena meta?
+   - a) Saber más de genómica
+   - b) Ser el mejor
+   - c) Mejorar mi perfil
+   - d) Publicar un pipeline de variantes antes del 30 de abril
+
+**Respuestas**
+
+- 1a: Sola abre la puerta; con proyecto, convence.
+- 2d: Los reales necesitan autorización escrita.
+- 3d: En caliente se decide mal.
+- 4c: En prestación de servicios pagas tu seguridad social y no hay prima, cesantías ni vacaciones.
+- 5c: Hasta la firma, todo puede cambiar.
+- 6b: Si se cae, no empiezas de cero.
+- 7d: Un tema que se repite es una señal clara.
+- 8c: La experiencia no se cierra estudiando.
+- 9c: Lo piden casi siempre y con poco tiempo.
+- 10d: Concreta, con fecha y bajo tu control.
