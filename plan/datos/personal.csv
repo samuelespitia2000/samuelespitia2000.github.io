@@ -1,0 +1,9 @@
+﻿id,nombre,cargo,jefe_id,sede
+1,Marta Rueda,Directora,,Norte
+2,Iván Soto,Coordinador,1,Norte
+3,Lucía Peña,Coordinadora,1,Centro
+4,Diego Mora,Enfermero,2,Norte
+5,Sara Gil,Enfermera,2,Norte
+6,Raúl Díaz,Enfermero,3,Centro
+7,Nora Paz,Auxiliar,4,Norte
+8,Tomás Vega,Auxiliar,6,Centro
