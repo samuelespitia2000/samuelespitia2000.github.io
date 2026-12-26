@@ -13750,6 +13750,7 @@ docker run --rm -it -v "$PWD":/w -w /w quay.io/biocontainers/fastqc:0.12.1--hdfd
 | Código | Casi siempre es |
 |---|---|
 | 1 | error de la herramienta: lee `.command.err` |
+| 125 | falló Docker, no tu programa; muchas veces se cortó la descarga de la imagen: repite con `-resume` |
 | 126 | el archivo no tiene permiso de ejecución |
 | 127 | programa no encontrado |
 | 137 | sin memoria |
@@ -13760,7 +13761,8 @@ docker run --rm -it -v "$PWD":/w -w /w quay.io/biocontainers/fastqc:0.12.1--hdfd
 - **La imagen no tiene `ps`.** Nextflow lo usa para medir recursos y falla. Las de BioContainers sí lo traen; en la tuya, instala `procps`.
 - **`ENTRYPOINT` en tu imagen.** Puede impedir que Nextflow ejecute su comando. Déjala sin ENTRYPOINT.
 - **Usar `latest`.**
-- **Docker sin memoria suficiente en Windows.** Se amplía en el archivo `.wslconfig`: `memory=12GB`.
+- **`rm: cannot remove 'work/...': Permission denied`.** Los archivos quedaron a nombre de `root` porque faltaba `docker.runOptions = '-u $(id -u):$(id -g)'`. Agrégalo, y borra los viejos con `sudo rm -rf work`.
+- **Docker sin memoria suficiente en Windows.** Se amplía en el archivo `.wslconfig` de tu carpeta de Windows: una línea `[wsl2]` y debajo `memory=12GB`. Luego `wsl --shutdown` en PowerShell y vuelve a abrir Ubuntu.
 
 ### Ejercicios
 
@@ -13975,8 +13977,11 @@ process {
     }
 }
 profiles {
-    docker { docker.enabled = true }
-    test   { params.entrada = "${projectDir}/test/muestras.csv" }
+    docker {
+        docker.enabled    = true
+        docker.runOptions = '-u $(id -u):$(id -g)'
+    }
+    test { params.entrada = "${projectDir}/test/muestras.csv" }
     cluster {
         process.executor = 'slurm'
         singularity.enabled = true
@@ -14001,13 +14006,13 @@ process {
     cpus = 1; memory = 2.GB; time = 1.h
     withLabel: 'pesado' { cpus = 8; memory = 32.GB }
     withName: 'MULTIQC'  { memory = 1.GB }
-    resourceLimits = [cpus: 8, memory: 14.GB]      // nunca pedir más de lo que hay
+    resourceLimits = [cpus: 8, memory: 7.GB]       // un poco menos de lo que muestra free -h
 }
 includeConfig 'conf/perfiles.config'
 report   { enabled = true; file = "${params.salida}/info/informe.html"; overwrite = true }
 timeline { enabled = true; file = "${params.salida}/info/tiempos.html"; overwrite = true }
 ```
-`resourceLimits` evita el error típico: un pipeline de nf-core pide 72 GB y tu portátil tiene 16.
+`resourceLimits` evita el error típico: un pipeline de nf-core pide 72 GB y tu portátil tiene 16. Ojo: WSL2 usa por defecto solo la **mitad** de la memoria del PC; con 16 GB, Nextflow ve unos 8.
 
 #### Ejecutores
 | Ejecutor | Dónde |
@@ -14047,9 +14052,9 @@ En vez de 10 opciones en la terminal: `nextflow run main.nf -params-file params.
 
 **Solución.** Para que cualquiera compruebe en minutos que funciona, con datos pequeños incluidos. nf-core lo exige en todos sus pipelines.
 
-**Ejercicio.** Tu portátil tiene 16 GB y `nf-core/rnaseq -profile test,docker` falla con *"Process requirement exceeds available memory"*. ¿Qué haces?
+**Ejercicio.** Tu portátil tiene 16 GB y `nf-core/rnaseq -profile test,docker` falla con *"Task requirement exceeds available memory"*. ¿Qué haces?
 
-**Solución.** Crear un `mi.config` con `process.resourceLimits = [cpus: 4, memory: 14.GB]` y correr con `-c mi.config`. No tocas el pipeline.
+**Solución.** Mirar con `free -h` cuánta memoria ve Linux (en WSL2, cerca de la mitad: 8 GB), crear un `mi.config` con `process.resourceLimits = [cpus: 4, memory: 6.GB]` y correr con `-c mi.config`. No tocas el pipeline.
 
 **Ejercicio.** ¿En qué orden gana cada valor? `nextflow.config` dice 2 CPU, `withName` dice 4 y la directiva dentro del proceso dice 1.
 
@@ -14119,8 +14124,11 @@ params {
     salida  = 'resultados'
 }
 profiles {
-    docker { docker.enabled = true }
-    test   { params.entrada = "${projectDir}/test/*_R{1,2}.fastq.gz" }
+    docker {
+        docker.enabled    = true
+        docker.runOptions = '-u $(id -u):$(id -g)'
+    }
+    test { params.entrada = "${projectDir}/test/*_R{1,2}.fastq.gz" }
 }
 ```
 Aquí `test` apunta a los FASTQ y no a una hoja CSV como ayer, porque este pipeline los busca con `fromFilePairs`. `modules/fastqc.nf` es el proceso FASTQC de la sesión 17.3.
@@ -14176,7 +14184,7 @@ Lo juntas al final con `.collectFile(name: 'versiones.txt', storeDir: params.sal
 Qué hace (con diagrama), requisitos (Nextflow y Docker, nada más), un comando que cualquiera puede copiar con `-profile test,docker`, y una tabla de parámetros con su valor por defecto.
 
 #### Datos de prueba dentro del repositorio
-Dos muestras de 10.000 lecturas pesan menos de 2 MB: caben. Así GitHub Actions puede correr el pipeline completo en cada cambio. Toma datos **públicos** y anota de dónde salieron.
+Dos muestras de 10.000 lecturas pesan unos 4 MB en total: caben. Así GitHub Actions puede correr el pipeline completo en cada cambio. Toma datos **públicos** y anota de dónde salieron.
 
 ### Errores comunes
 - **Subir los FASTQ completos.** GitHub no acepta archivos de más de 100 MB.
@@ -14311,7 +14319,16 @@ Correrlo con sus propios datos de prueba:
 ```bash
 nextflow run nf-core/rnaseq -r 3.28.0 -profile test,docker --outdir prueba
 ```
-Descarga bastante la primera vez. Si tu equipo no puede, lee un informe de ejemplo: en la página del pipeline, pestaña de resultados (*Results*).
+La primera vez descarga muchas imágenes: reserva 30 GB de disco y cerca de una hora. Puedes dejarlo corriendo mientras lees.
+
+**Si se corta una descarga** (código 125, *connection reset by peer*), no perdiste nada: repite el mismo comando con `-resume`. Si falla siempre la misma imagen, copia su nombre de la línea `Container:` y descárgala aparte con `docker pull NOMBRE` hasta que termine.
+
+**Si se detiene con *exceeds available memory***, es normal: pide 12 GB o más, y WSL2 solo usa la mitad de la memoria de tu PC. Mira cuánta tienes con `free -h`, pon un poco menos en un archivo `mi.config` y repite con `-resume`:
+```bash
+echo 'process.resourceLimits = [cpus: 4, memory: 6.GB]' > mi.config
+nextflow run nf-core/rnaseq -r 3.28.0 -profile test,docker --outdir prueba -c mi.config -resume
+```
+Si tu equipo no puede, lee un informe de ejemplo: en la página del pipeline, pestaña de resultados (*Results*).
 
 Tu proyecto contra nf-core:
 
@@ -14766,7 +14783,7 @@ cor(log2(m$NumReads.x + 1), log2(m$NumReads.y + 1))        # esperado: más de 0
 Con el mismo programa y el mismo índice da casi 1. Si da 0.9, algo cambió: versión, transcriptoma o recorte.
 
 ### Errores comunes
-- **Tasa de mapeo baja con datos `--gencode`** sin esa opción: los nombres no cuadran después con tx2gene.
+- **Olvidar `--gencode`** con un transcriptoma de GENCODE. El mapeo sale igual de bien, pero cada nombre queda con todo lo que sigue a la barra (`ENST...|ENSG...|`) y no cuadra con tx2gene.
 - **Pasar R1 y R2 cruzados** en una muestra. Mapea casi 0.
 - **Usar TPM en DESeq2.**
 - **Comparar TPM entre estudios distintos.** Hay efecto de lote.
@@ -14849,7 +14866,7 @@ archivos <- file.path(muestras$muestra, "quant.sf")
 names(archivos) <- muestras$muestra
 stopifnot(all(file.exists(archivos)))
 
-txi <- tximport(archivos, type = "salmon", tx2gene = tx2gene, ignoreTxVersion = TRUE)
+txi <- tximport(archivos, type = "salmon", tx2gene = tx2gene, ignoreAfterBar = TRUE)
 rownames(muestras) <- muestras$muestra
 dds <- DESeqDataSetFromTximport(txi, muestras, ~ condicion)
 dds$condicion <- relevel(dds$condicion, ref = "control")
@@ -14881,10 +14898,10 @@ process DESEQ2 {
     """
 }
 ```
-La imagen propia, porque necesitas los dos paquetes juntos:
+La imagen propia, porque necesitas los paquetes juntos (`apeglm` se usa en *Más a fondo*):
 ```dockerfile
 FROM bioconductor/bioconductor_docker:RELEASE_3_20
-RUN R -e "BiocManager::install(c('tximport','DESeq2'), ask=FALSE, update=FALSE)"
+RUN R -e "BiocManager::install(c('tximport','DESeq2','apeglm'), ask=FALSE, update=FALSE)"
 ```
 
 ### Más a fondo
@@ -14921,6 +14938,7 @@ Envuélvelo si funciona, tiene menos de 200 líneas y solo le faltan argumentos.
 ### Errores comunes
 - **Pasar datos normalizados o decimales.** Exige conteos. Con Salmon, `tximport` se encarga.
 - **`path quants` y archivos con el mismo nombre.** Todas las muestras tienen `quant.sf`; por eso publicas la **carpeta** con el id y no el archivo suelto.
+- **"None of the transcripts in the quantification files are present in the first column of tx2gene".** Los nombres no son iguales. El mensaje te muestra ejemplos de los dos lados: compáralos. Si uno trae barras, `ignoreAfterBar = TRUE` las quita. Si solo Salmon trae versión (`.7` al final), usa `ignoreTxVersion = TRUE`; si la traen los dos, no la uses.
 - **Muestras en distinto orden** en el diseño y en los conteos.
 - **Sin réplicas.** Con una muestra por grupo no hay estadística posible.
 
@@ -15028,8 +15046,12 @@ Para la imagen propia de DESeq2, súbela a GitHub Packages o incluye el paso `do
 #### Que el perfil `test` funcione desde GitHub
 Agrega los tres archivos de prueba en `nextflow.config`:
 ```groovy
+process.memory = 2.GB
 profiles {
-    docker { docker.enabled = true }
+    docker {
+        docker.enabled    = true
+        docker.runOptions = '-u $(id -u):$(id -g)'
+    }
     test {
         params.entrada       = "${projectDir}/test/muestras.csv"
         params.transcriptoma = "${projectDir}/test/transcriptoma.fa.gz"
@@ -15037,6 +15059,8 @@ profiles {
     }
 }
 ```
+`process.memory` evita un susto: sin ese dato, Nextflow lanza tantas tareas como procesadores tengas y puede agotar la memoria (código 137). Con él, solo lanza las que caben.
+
 Falta un detalle. Una ruta como `A_R1.fastq.gz` dentro de la hoja se busca en la carpeta **donde estás parado**, y quien ejecuta desde GitHub no tiene ahí tus datos. Búscala al lado de la hoja:
 ```nextflow
 hoja = file(params.entrada, checkIfExists: true)
