@@ -13606,20 +13606,20 @@ Un proceso solo se puede llamar una vez por nombre. Con `as` lo reutilizas antes
 | todo en un archivo | módulos |
 
 #### La sintaxis estricta (desde la versión 26.04)
-Nextflow ahora revisa tu código antes de correr y rechaza cosas que antes pasaban. Las que verás en tutoriales viejos:
+Nextflow ahora revisa tu código antes de correr. Lo que verás en tutoriales viejos:
 
-| Antes | Ahora |
-|---|---|
-| `Channel.of(1, 2)` | `channel.of(1, 2)`, con minúscula |
-| `.map { it * 2 }` | `.map { x -> x * 2 }` |
-| comando sin la palabra `script:` | `script:` es obligatorio si hay entradas o salidas |
-| `println` suelto fuera de todo | dentro de `workflow { }` |
-| ciclos `for` | `.each { x -> ... }` |
+| Antes | Ahora | Si usas la forma vieja |
+|---|---|---|
+| `Channel.of(1, 2)` | `channel.of(1, 2)`, con minúscula | todavía corre; `lint` avisa |
+| `.map { it * 2 }` | `.map { x -> x * 2 }` | todavía corre; `lint` avisa |
+| comando sin la palabra `script:` | `script:` es obligatorio si hay entradas o salidas | no arranca |
+| `println` suelto fuera de todo | dentro de `workflow { }` | no arranca |
+| ciclos `for` | `.each { x -> ... }` | no arranca |
 
 `nextflow lint main.nf` te muestra todos los problemas juntos. Si un pipeline viejo no arranca, `export NXF_SYNTAX_PARSER=v1` usa las reglas anteriores mientras lo actualizas.
 
 ### Errores comunes
-- **`No such variable: total`.** Es una variable de bash sin la barra: `\${total}`.
+- **`total` is not defined** (en versiones anteriores, *No such variable: total*). Es una variable de bash sin la barra: `\${total}`.
 - **"Missing output file(s)".** El comando terminó bien, pero el archivo no se llama como declaraste. Mira la carpeta de `work/`.
 - **Coma olvidada en la tupla** o distinto número de elementos entre la salida de uno y la entrada del otro.
 - **`params.x` dentro de un módulo.** Funciona, pero es mejor pasarlo como entrada.
@@ -14032,9 +14032,9 @@ En vez de 10 opciones en la terminal: `nextflow run main.nf -params-file params.
 `informe.html` compara, para cada proceso, la memoria **pedida** con la **usada**. Si pediste 32 y usó 3, baja el pedido: en la nube es dinero, y en un clúster es tiempo de espera en la cola.
 
 ### Errores comunes
-- **`-profile test, docker`** con espacio. Va sin espacio: `test,docker`.
+- **`-profile test, docker`** con espacio. Solo se activa `test`, y Nextflow no te avisa. Va sin espacio: `test,docker`.
 - **`--profile`** con dos guiones. Es opción de Nextflow: un guion.
-- **Dos perfiles que cambian lo mismo.** Gana el que aparece después en el archivo de configuración.
+- **Dos perfiles que cambian lo mismo.** Gana el que escribes de último: en `-profile test,docker` gana `docker`. En versiones viejas mandaba el orden del archivo de configuración.
 - **Una opción `--guardar false`.** Con la sintaxis estricta llega como **texto** "false", que cuenta como verdadero. Usa `params.guardar.toBoolean()`.
 
 ### Ejercicios
@@ -14112,6 +14112,19 @@ workflow {
     MULTIQC(FASTQC.out.collect())
 }
 ```
+`nextflow.config`:
+```groovy
+params {
+    entrada = null
+    salida  = 'resultados'
+}
+profiles {
+    docker { docker.enabled = true }
+    test   { params.entrada = "${projectDir}/test/*_R{1,2}.fastq.gz" }
+}
+```
+Aquí `test` apunta a los FASTQ y no a una hoja CSV como ayer, porque este pipeline los busca con `fromFilePairs`. `modules/fastqc.nf` es el proceso FASTQC de la sesión 17.3.
+
 `modules/multiqc.nf`:
 ```nextflow
 process MULTIQC {
@@ -14264,7 +14277,7 @@ Dos muestras de 10.000 lecturas pesan menos de 2 MB: caben. Así GitHub Actions 
 - 7b: Junta todo en un solo elemento.
 - 8d: `mix` solo los junta y `combine` hace todas las parejas.
 - 9d: Un guion, separados por coma y sin espacio.
-- 10c: Es la sintaxis estricta, activa por defecto desde la versión 26.04.
+- 10c: La forma vieja todavía corre, pero está marcada como obsoleta y `nextflow lint` te avisa.
 
 
 # Semana 18: Nextflow aplicado a tu proyecto RNA-seq
@@ -14296,7 +14309,7 @@ TRATADO_1,t1_R1.fastq.gz,t1_R2.fastq.gz,auto
 ### Ejemplo
 Correrlo con sus propios datos de prueba:
 ```bash
-nextflow run nf-core/rnaseq -profile test,docker --outdir prueba
+nextflow run nf-core/rnaseq -r 3.28.0 -profile test,docker --outdir prueba
 ```
 Descarga bastante la primera vez. Si tu equipo no puede, lee un informe de ejemplo: en la página del pipeline, pestaña de resultados (*Results*).
 
@@ -14353,6 +14366,7 @@ Con STAR en humano: cerca de 40 GB de memoria y 30 GB para el índice. En tu por
 - **Dos filas con el mismo `sample`.** No es un error: nf-core las une como la misma muestra secuenciada en varias corridas. Si eran muestras distintas, las mezclaste.
 - **Mezclar genoma y anotación de fuentes distintas** (Ensembl usa `1` y UCSC usa `chr1`). Cuenta casi cero.
 - **No fijar `-r`.**
+- **Pipeline viejo con Nextflow nuevo.** Por ejemplo, `-r 3.18.0` con Nextflow 26 se detiene con *Config parsing failed*. Usa una versión reciente del pipeline. Si necesitas justo esa, escribe antes `export NXF_SYNTAX_PARSER=v1`.
 
 ### Ejercicios
 
@@ -14360,7 +14374,7 @@ Con STAR en humano: cerca de 40 GB de memoria y 30 GB para el índice. En tu por
 
 **Solución.** "Empezaría con nf-core/rnaseq, con una versión fija: está probado y documentado. Haría uno propio solo si hay un paso que no cubre. Construí uno para entender cómo funciona por dentro."
 
-**Ejercicio.** ¿Por qué se usa `-r 3.18.0` (o la versión que sea) al ejecutar un pipeline de nf-core?
+**Ejercicio.** ¿Por qué se usa `-r 3.28.0` (o la versión que sea) al ejecutar un pipeline de nf-core?
 
 **Solución.** Para fijar la versión del pipeline. Es la misma razón por la que no usas `latest` en Docker.
 
@@ -15011,6 +15025,27 @@ jobs:
 ```
 Para la imagen propia de DESeq2, súbela a GitHub Packages o incluye el paso `docker build`.
 
+#### Que el perfil `test` funcione desde GitHub
+Agrega los tres archivos de prueba en `nextflow.config`:
+```groovy
+profiles {
+    docker { docker.enabled = true }
+    test {
+        params.entrada       = "${projectDir}/test/muestras.csv"
+        params.transcriptoma = "${projectDir}/test/transcriptoma.fa.gz"
+        params.tx2gene       = "${projectDir}/test/tx2gene.csv"
+    }
+}
+```
+Falta un detalle. Una ruta como `A_R1.fastq.gz` dentro de la hoja se busca en la carpeta **donde estás parado**, y quien ejecuta desde GitHub no tiene ahí tus datos. Búscala al lado de la hoja:
+```nextflow
+hoja = file(params.entrada, checkIfExists: true)
+muestras = channel.fromPath(hoja)
+    .splitCsv(header: true)
+    .map { f -> tuple(f.muestra, [f.r1, f.r2].collect { r -> file(hoja.parent.resolve(r), checkIfExists: true) }) }
+```
+Así, en `test/muestras.csv` basta con escribir `A_R1.fastq.gz`. Las rutas completas (`/home/...`) siguen funcionando.
+
 #### Compara con el flujo manual, en una tabla
 | | A mano | Con el pipeline |
 |---|---|---|
@@ -15029,7 +15064,9 @@ Al final del README: Nextflow, Salmon, DESeq2, tximport, FastQC y MultiQC con su
 | Parámetro | Obligatorio | Por defecto | Qué es |
 |---|---|---|---|
 | `--entrada` | sí | | hoja con las muestras |
-| `--indice` | sí | | índice de Salmon |
+| `--transcriptoma` | sí | | transcritos en FASTA, para el índice |
+| `--tx2gene` | sí | | tabla de transcrito a gen |
+| `--indice` | no | | índice de Salmon ya hecho; si lo das, no se construye |
 | `--salida` | no | `resultados` | carpeta donde quedan los archivos |
 
 Agrega los requisitos (Nextflow, Docker, memoria mínima), un comando que se pueda copiar y pegar, cuánto tarda con los datos de prueba y cómo se ve la carpeta de resultados.

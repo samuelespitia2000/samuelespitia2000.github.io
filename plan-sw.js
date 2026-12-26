@@ -1,5 +1,5 @@
 // Permite abrir el plan sin internet. Solo controla plan-estudio.html, no el portafolio.
-const C='plan-my3dd23q', LIB='plan-librerias';
+const C='plan-my3xg6fn', LIB='plan-librerias';
 const BASE=['plan-estudio.html','plan/manifest.webmanifest','plan/icono-192.png','plan/datos/sesiones.csv','plan/datos/pacientes.csv','plan/datos/maquinas.csv','plan/datos/personal.csv','plan/datos/eps.csv'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(BASE)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x.startsWith('plan-')&&x!==C&&x!==LIB).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
